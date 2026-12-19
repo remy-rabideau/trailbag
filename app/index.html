@@ -245,7 +245,7 @@ function IngredientForm({ initial, folders, onSave, onCancel }) {
   // Fields you haven't touched keep their latest saved value, which another tab may have changed while this form was open.
   const [opened] = useState(f);
   const set = (k, v) => setF(p => ({ ...p, [k]: v }));
-  const valid = f.name.trim() && [f.rehydrationRatio, f.calPerG, f.fatPerG, f.sodiumPerG, f.carbPerG, f.fiberPerG, f.proteinPerG].every(v => v !== "" && !isNaN(v) && Number(v) >= 0) && Number(f.rehydrationRatio) > 0;
+  const valid = f.name.trim() && [f.rehydrationRatio, f.calPerG, f.fatPerG, f.sodiumPerG, f.carbPerG, f.fiberPerG, f.proteinPerG].every(v => v !== "" && !isNaN(v) && Number(v) >= 0);
   const fields = [
     { key: "rehydrationRatio", label: "Rehydration Ratio", unit: "× water" },
     { key: "calPerG", label: "Calories", unit: "per g" },

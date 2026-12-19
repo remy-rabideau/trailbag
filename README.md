@@ -75,7 +75,7 @@ To reset a forgotten password there's no email flow; delete the user's row with 
 
 ### Ingredients
 
-Each ingredient stores per-gram nutritional values and a **rehydration ratio** (how many grams of water the ingredient absorbs when rehydrated). A ratio of `2.0` means 100g dry weight requires 200g of water.
+Each ingredient stores per-gram nutritional values and a **rehydration ratio** (how many grams of water the ingredient absorbs when rehydrated). A ratio of `2.0` means 100g dry weight requires 200g of water. Use `0` for foods that need no water.
 
 Built-in defaults include instant rice, freeze-dried chicken, dehydrated black beans, and tomato powder. You can add, edit, or delete any ingredient.
 
