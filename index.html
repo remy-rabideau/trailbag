@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TrailBag — Backpacking Meal Planner</title>
+<meta name="description" content="TrailBag is a recipe planner for dehydrated and freeze-dried backpacking meals: dry weight, rehydration water, calories, macros and calories per ounce for every recipe.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23c97b3a' stroke-width='2'><path d='M3 20L9 6l4 8 3-4 5 10H3z'/></svg>">
+<script>
+  // Links from when the app lived here (trailbag.camp/#/recipes/abc) open in the app.
+  if (location.hash.startsWith("#/")) location.replace("https://app.trailbag.camp/" + location.hash.slice(2));
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/site.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="TrailBag home">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 20L9 6l4 8 3-4 5 10H3z"/></svg>
+      <b>Trail<span>Bag</span></b>
+    </a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="/about">About</a>
+      <a class="btn btn-primary btn-small" href="https://app.trailbag.camp/">Open TrailBag</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="wrap">
+      <div>
+        <p class="eyebrow">Backpacking meal planner</p>
+        <h1>Pack lighter. Eat better on trail.</h1>
+        <p class="lede">TrailBag is a recipe planner for dehydrated and freeze-dried backpacking meals. Build a meal from your ingredients and it works out the dry weight, the water to rehydrate it, the calories and macros, and how many calories you get for every ounce you carry.</p>
+        <div class="actions">
+          <a class="btn btn-primary" href="https://app.trailbag.camp/">Open TrailBag</a>
+          <a class="btn btn-ghost" href="/about#how-to-use">How it works</a>
+        </div>
+      </div>
+
+      <figure class="sample" aria-label="Example recipe in TrailBag">
+        <div class="sample-title">Rice &amp; Chicken Bowl</div>
+        <div class="sample-meta">1 serving · 2 ingredients</div>
+        <div class="stats">
+          <div class="stat water"><div class="label">Water</div><div class="value">6.3 <small>oz</small></div><div class="sub">180g</div></div>
+          <div class="stat dry"><div class="label">Dry wt</div><div class="value">3.9 <small>oz</small></div><div class="sub">110g</div></div>
+          <div class="stat cal"><div class="label">Cal/oz</div><div class="value">98</div><div class="sub">381 kcal</div></div>
+        </div>
+        <ul class="rows">
+          <li><span>Instant Rice<small>288 cal · 120g water</small></span><span>80g</span></li>
+          <li><span>Freeze-Dried Chicken<small>93 cal · 60g water · 21g protein</small></span><span>30g</span></li>
+        </ul>
+        <div class="chips"><span class="chip">Dinner</span><span class="chip">High protein</span></div>
+      </figure>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <h2>Everything a trail meal needs to add up</h2>
+      <p class="intro">Enter each ingredient's nutrition once, then build as many meals from it as you like. Every number updates as you change the recipe.</p>
+      <div class="features">
+        <div class="feature"><h3>Recipe builder</h3><p>Combine ingredients by dry weight and see the totals for calories, fat, sodium, carbs, fiber and protein.</p></div>
+        <div class="feature"><h3>Water calculator</h3><p>Know how much water each meal needs to rehydrate, so you can plan your carry between sources.</p></div>
+        <div class="feature"><h3>Calories per ounce</h3><p>Rankings sort your meals by caloric density, the number that decides what earns a place in your pack.</p></div>
+        <div class="feature"><h3>Serving scaler</h3><p>Cooking for two, or three days of breakfasts? Scale any recipe and every weight updates with it.</p></div>
+        <div class="feature"><h3>Printable recipe cards</h3><p>Print a card for each meal with its ingredients, water and nutrition, ready for your food bag.</p></div>
+        <div class="feature"><h3>Tags and your own order</h3><p>Tag meals as breakfast, dinner or anything else, filter by tag, and drag recipes into the order you want.</p></div>
+        <div class="feature"><h3>On every device</h3><p>Create an account and your recipes follow you to your phone and laptop, or keep everything in your browser.</p></div>
+        <div class="feature"><h3>Your data, exportable</h3><p>Export your recipes and ingredients to a file for backup or sharing, and import them anywhere.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section cta">
+    <div class="wrap">
+      <h2>Plan your next trip's meals</h2>
+      <p>Start with the included ingredients or add your own. No account needed to try it.</p>
+      <div class="actions">
+        <a class="btn btn-primary" href="https://app.trailbag.camp/">Open TrailBag</a>
+        <a class="btn btn-ghost" href="/about">About TrailBag</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <span>Made by <a href="https://remy.rabideau.org" target="_blank" rel="noopener">Remy Rabideau</a></span>
+    <nav aria-label="Footer">
+      <a href="/about">About</a>
+      <a href="https://app.trailbag.camp/">Open TrailBag</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,22 @@
+# Never serve SQLite database files, even if one ends up outside data/.
+<FilesMatch "\.(sqlite|sqlite3|db)$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # This folder is also reachable as trailbag.camp/app/. Send those visitors to
+  # app.trailbag.camp so there's one address (one sign-in, one set of saved data).
+  RewriteCond %{HTTP_HOST} ^(www\.)?trailbag\.camp$ [NC]
+  RewriteRule ^(.*)$ https://app.trailbag.camp/$1 [R=301,L]
+
+  # Pages like /recipes/abc123 have no file of their own: index.html shows them.
+  RewriteRule ^(?:recipes|ingredients|rankings)(?:/.*)?$ index.html [L]
+</IfModule>

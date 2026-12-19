@@ -1,0 +1,5 @@
+# Accounts and saved recipes: never commit
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.db

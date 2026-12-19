@@ -1,0 +1,22 @@
+# Never serve SQLite database files, even if one ends up outside app/data/.
+<FilesMatch "\.(sqlite|sqlite3|db)$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # trailbag.camp/about shows about.html, and the .html address redirects there.
+  RewriteCond %{THE_REQUEST} \s/+about\.html[\s?]
+  RewriteRule ^about\.html$ /about [R=301,L]
+  RewriteRule ^about/?$ about.html [L]
+
+  # App pages that people may type or bookmark on the main domain.
+  RewriteRule ^((?:recipes|ingredients|rankings)(?:/.*)?)$ https://app.trailbag.camp/$1 [R=301,L]
+</IfModule>

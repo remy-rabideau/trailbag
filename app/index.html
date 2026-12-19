@@ -1,0 +1,1671 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TrailBag — Backpacking Recipes</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23c97b3a' stroke-width='2'><path d='M3 20L9 6l4 8 3-4 5 10H3z'/></svg>">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #1a1a17; }
+  #root { min-height: 100vh; }
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.26.9/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-type="module">
+const { useState, useEffect, useCallback, useMemo, useRef } = React;
+
+// localStorage-based storage shim
+window.storage = {
+  get: async (key) => { const v = localStorage.getItem(key); return v ? { key, value: v } : null; },
+  set: async (key, value) => { localStorage.setItem(key, value); return { key, value }; },
+  delete: async (key) => { localStorage.removeItem(key); return { key, deleted: true }; },
+  list: async (prefix) => ({ keys: Object.keys(localStorage).filter(k => !prefix || k.startsWith(prefix)) }),
+};
+
+// Accounts API (api.php, next to this file)
+// `user` = the account this tab is showing. The server refuses the request if
+// another tab has signed in as someone else since.
+async function api(action, body, { keepalive, user } = {}) {
+  const headers = user ? { "X-TrailBag-User": user } : {};
+  const opts = body === undefined
+    ? { credentials: "same-origin", headers }
+    : { method: "POST", credentials: "same-origin", keepalive, headers: { ...headers, "Content-Type": "application/json", "X-TrailBag": "1" }, body: JSON.stringify(body) };
+  const res = await fetch(`${BASE_PATH}api.php?action=${action}`, opts);
+  let json = null; try { json = await res.json(); } catch {}
+  if (!res.ok || !json) {
+    const err = new Error(json?.error || `Request failed (${res.status})`);
+    err.status = res.status; err.data = json?.data; throw err;
+  }
+  return json;
+}
+
+// Data saved in this browser (used when not signed in)
+function readLocalData() {
+  try {
+    const ings = localStorage.getItem("bp-ingredients"), recs = localStorage.getItem("bp-recipes");
+    return { ingredients: ings ? JSON.parse(ings) : defaultIngredients, recipes: recs ? JSON.parse(recs) : [], hadData: !!recs && JSON.parse(recs).length > 0 };
+  } catch { return { ingredients: defaultIngredients, recipes: [], hadData: false }; }
+}
+// The same, but null when nothing readable is saved.
+function readStoredData() {
+  try {
+    const ings = localStorage.getItem("bp-ingredients"), recs = localStorage.getItem("bp-recipes");
+    if (ings === null && recs === null) return null;
+    return { ingredients: ings ? JSON.parse(ings) : defaultIngredients, recipes: recs ? JSON.parse(recs) : [] };
+  } catch { return null; }
+}
+// Changes that haven't been confirmed by the server yet. Each open tab keeps its
+// own copy, so tabs can't overwrite each other's.
+const TAB_ID = uid();
+const backupPrefix = (username) => `bp-unsaved-${username.toLowerCase()}`;
+const backupKey = (username) => `${backupPrefix(username)}:${TAB_ID}`;
+function writeBackup(username, value) {
+  try { value ? localStorage.setItem(backupKey(username), JSON.stringify(value)) : localStorage.removeItem(backupKey(username)); } catch {}
+}
+// Returns every backup for this user (from any tab) and removes them from storage.
+function takeBackups(username) {
+  const prefix = backupPrefix(username), out = [];
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key !== prefix && !key.startsWith(prefix + ":")) continue; // no ":" = saved by an older version
+      try { const b = JSON.parse(localStorage.getItem(key)); if (b) out.push(b); } catch {}
+      localStorage.removeItem(key);
+    }
+  } catch {}
+  return out;
+}
+
+// --- Merging ---
+// When two tabs (or devices) both changed something, their changes are combined by
+// comparing each side with the last version they had in common (`base`).
+const isSame = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+const pickData = (d) => ({ ingredients: d?.ingredients || [], recipes: d?.recipes || [] });
+const sameData = (a, b) => isSame(a.ingredients, b.ingredients) && isSame(a.recipes, b.recipes);
+// An ingredient normally appears once per recipe, but imported data may repeat one.
+function itemKeys(items) {
+  const seen = new Map();
+  return items.map(it => { const n = (seen.get(it.ingredientId) || 0) + 1; seen.set(it.ingredientId, n); return `${it.ingredientId}#${n}`; });
+}
+const FIELD_KEYS = { items: itemKeys, tags: (tags) => tags.map(tagKey) }; // fields that are lists
+
+// undefined = doesn't exist. An edit beats a delete; if both sides changed the same value, `mine` wins.
+function mergeValue(base, mine, theirs) {
+  if (isSame(mine, theirs) || isSame(theirs, base)) return mine;
+  if (isSame(mine, base) || mine === undefined) return theirs;
+  if (theirs === undefined) return mine;
+  const isObject = (x) => !!x && typeof x === "object" && !Array.isArray(x);
+  if (!isObject(mine) || !isObject(theirs)) return mine;
+  const out = {};
+  for (const k of new Set([...Object.keys(theirs), ...Object.keys(mine)])) {
+    const v = FIELD_KEYS[k]
+      ? mergeList(base?.[k] || [], mine[k] || [], theirs[k] || [], FIELD_KEYS[k])
+      : mergeValue(base?.[k], mine[k], theirs[k]);
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+// `keep`: keys that must survive even if one side deleted them.
+function mergeList(base, mine, theirs, keysOf, keep = new Set()) {
+  const index = (list) => new Map(keysOf(list).map((k, i) => [k, list[i]]));
+  const b = index(base), m = index(mine), t = index(theirs);
+  // Use my order if I rearranged the list, otherwise theirs. Entries only the other
+  // side has go right after the entry they followed there.
+  const common = (map) => [...map.keys()].filter(k => b.has(k) && m.has(k) && t.has(k));
+  const [lead, other] = sameOrder(common(m), common(b)) ? [t, m] : [m, t];
+  const order = [...lead.keys()];
+  let prev = null;
+  for (const k of other.keys()) {
+    if (!lead.has(k)) order.splice(prev === null ? 0 : order.indexOf(prev) + 1, 0, k);
+    prev = k;
+  }
+  return order
+    .map(k => mergeValue(b.get(k), m.get(k), t.get(k)) ?? (keep.has(k) ? m.get(k) ?? t.get(k) : undefined))
+    .filter(x => x !== undefined);
+}
+function mergeData(base, mine, theirs) {
+  if (sameData(mine, base)) return pickData(theirs);
+  if (sameData(theirs, base)) return pickData(mine);
+  const ids = (list) => list.map(idKey);
+  const recipes = mergeList(base.recipes, mine.recipes, theirs.recipes, ids);
+  // Don't let one side delete an ingredient the other side just used in a recipe.
+  const used = new Set(recipes.flatMap(r => (r.items || []).map(it => String(it.ingredientId))));
+  return { ingredients: mergeList(base.ingredients, mine.ingredients, theirs.ingredients, ids, used), recipes };
+}
+// What this tab knows about the server's copy:
+//   synced  - the last version it's known to have held (what our changes are based on)
+//   sent    - saves we sent but got no answer for; the server may or may not have them
+//   unsaved - id ("rev") of our latest change, until it's sent
+//   pull    - true when another tab or device may have saved something
+const MAX_SENT = 20;
+const newSync = (data) => ({ synced: { ...pickData(data), rev: data?.rev ?? null }, sent: [], unsaved: null, pull: false });
+const baseRevsOf = (s) => [s.synced.rev, ...s.sent.map(p => p.rev)];
+const getLocalMode = () => { try { return localStorage.getItem("bp-mode") === "local"; } catch { return false; } };
+const setLocalMode = (on) => { try { on ? localStorage.setItem("bp-mode", "local") : localStorage.removeItem("bp-mode"); } catch {} };
+
+const GRAMS_TO_OZ = 0.03527396;
+
+const defaultIngredients = [
+  { id: "1", name: "Instant Rice", rehydrationRatio: 1.5, calPerG: 3.6, fatPerG: 0.005, sodiumPerG: 0.002, carbPerG: 0.79, fiberPerG: 0.01, proteinPerG: 0.07 },
+  { id: "2", name: "Freeze-Dried Chicken", rehydrationRatio: 2.0, calPerG: 3.1, fatPerG: 0.04, sodiumPerG: 0.015, carbPerG: 0.0, fiberPerG: 0.0, proteinPerG: 0.7 },
+  { id: "3", name: "Dehydrated Black Beans", rehydrationRatio: 2.5, calPerG: 3.4, fatPerG: 0.01, sodiumPerG: 0.001, carbPerG: 0.47, fiberPerG: 0.15, proteinPerG: 0.21 },
+  { id: "4", name: "Tomato Powder", rehydrationRatio: 4.0, calPerG: 3.0, fatPerG: 0.005, sodiumPerG: 0.12, carbPerG: 0.56, fiberPerG: 0.16, proteinPerG: 0.12 },
+];
+
+function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+
+const Icons = {
+  plus: <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>,
+  edit: <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M11.5 1.5l3 3L5 14H2v-3L11.5 1.5z"/></svg>,
+  trash: <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 4 4 14 12 14 13 4"/><line x1="1" y1="4" x2="15" y2="4"/><path d="M6 4V2h4v2"/></svg>,
+  water: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2c0 0-8 9.27-8 14a8 8 0 0016 0C20 11.27 12 2 12 2z"/></svg>,
+  back: <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="13" y1="8" x2="3" y2="8"/><polyline points="7 4 3 8 7 12"/></svg>,
+  mountain: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M3 20L9 6l4 8 3-4 5 10H3z"/></svg>,
+  fire: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2c1 4-2 6-2 10a4 4 0 008 0c0-4-3-5-3-8 0 0-1 2-3 2s-2-2 0-4z"/></svg>,
+  bag: <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="4" width="16" height="18" rx="2"/><path d="M8 4V2h8v2"/><line x1="4" y1="10" x2="20" y2="10"/></svg>,
+  download: <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M8 2v9"/><polyline points="4 8 8 12 12 8"/><path d="M2 14h12"/></svg>,
+  upload: <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M8 11V2"/><polyline points="4 5 8 1 12 5"/><path d="M2 14h12"/></svg>,
+  print: <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="4 6 4 1 12 1 12 6"/><rect x="2" y="6" width="12" height="6" rx="1"/><polyline points="4 10 4 15 12 15 12 10"/></svg>,
+  user: <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="8" cy="5" r="3"/><path d="M2 15c0-3.3 2.7-5 6-5s6 1.7 6 5"/></svg>,
+  servings: <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="8" cy="5" r="3"/><circle cx="4" cy="12" r="2.5"/><circle cx="12" cy="12" r="2.5"/></svg>,
+  folder: <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M1.5 12.5v-9h4.5l1.5 2h7v7z"/></svg>,
+  chevron: <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 8 11 13 6"/></svg>,
+  grip: <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><circle cx="5.5" cy="3.5" r="1.3"/><circle cx="10.5" cy="3.5" r="1.3"/><circle cx="5.5" cy="8" r="1.3"/><circle cx="10.5" cy="8" r="1.3"/><circle cx="5.5" cy="12.5" r="1.3"/><circle cx="10.5" cy="12.5" r="1.3"/></svg>,
+};
+
+const font = `'DM Sans', 'Helvetica Neue', sans-serif`;
+const mono = `'DM Mono', 'Courier New', monospace`;
+
+const C = {
+  bg: "#1a1a17", surface: "#232320", surfaceHover: "#2c2c28", card: "#282825",
+  border: "#3a3a34", borderLight: "#4a4a42", text: "#e8e4d9", textMuted: "#9e9a8b",
+  textDim: "#6e6b5f", accent: "#c97b3a", accentDim: "#a06228", accentGlow: "rgba(201,123,58,0.12)",
+  green: "#6a9f5b", greenDim: "#4a7a3e", blue: "#5b8fa0", red: "#b85c4a", redDim: "#8a4535",
+  tag: "#3a3826", tagText: "#c9bc8a", gold: "#d4a843", silver: "#a0a0a0", bronze: "#b07840",
+};
+
+function Button({ children, onClick, variant = "default", small, style, disabled, ...props }) {
+  const base = {
+    fontFamily: font, fontSize: small ? 12 : 13, fontWeight: 600,
+    border: "none", borderRadius: 6, cursor: disabled ? "default" : "pointer",
+    display: "inline-flex", alignItems: "center", gap: 6,
+    padding: small ? "5px 10px" : "8px 16px",
+    transition: "all 0.15s ease", opacity: disabled ? 0.4 : 1, letterSpacing: "0.02em",
+  };
+  const variants = {
+    default: { background: C.surface, color: C.text, border: `1px solid ${C.border}` },
+    accent: { background: C.accent, color: "#fff" },
+    danger: { background: "transparent", color: C.red, border: `1px solid ${C.red}44` },
+    ghost: { background: "transparent", color: C.textMuted },
+    green: { background: C.green, color: "#fff" },
+  };
+  return <button onClick={onClick} disabled={disabled} style={{ ...base, ...variants[variant], ...style }} {...props}>{children}</button>;
+}
+
+function Input({ label, unit, style, ...props }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+      {label && <label style={{ fontFamily: font, fontSize: 11, fontWeight: 600, color: C.textMuted, letterSpacing: "0.06em", textTransform: "uppercase" }}>{label}</label>}
+      <div style={{ display: "flex", alignItems: "center", gap: 0 }}>
+        <input style={{ fontFamily: mono, fontSize: 14, padding: "8px 10px", background: C.bg, color: C.text, border: `1px solid ${C.border}`, borderRadius: unit ? "6px 0 0 6px" : 6, outline: "none", width: "100%", ...style }} {...props} />
+        {unit && <span style={{ fontFamily: mono, fontSize: 11, padding: "8px 8px", background: C.surface, color: C.textDim, border: `1px solid ${C.border}`, borderLeft: "none", borderRadius: "0 6px 6px 0", whiteSpace: "nowrap" }}>{unit}</span>}
+      </div>
+    </div>
+  );
+}
+
+function Modal({ open, onClose, title, children, width = 480 }) {
+  if (!open) return null;
+  return (
+    <div style={{ position: "fixed", inset: 0, zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.6)", backdropFilter: "blur(4px)" }} onClick={onClose}>
+      <div onClick={e => e.stopPropagation()} style={{ background: C.surface, borderRadius: 12, border: `1px solid ${C.border}`, width: "90%", maxWidth: width, maxHeight: "90vh", overflow: "auto", boxShadow: "0 24px 80px rgba(0,0,0,0.5)" }}>
+        <div style={{ padding: "16px 20px", borderBottom: `1px solid ${C.border}`, fontFamily: font, fontSize: 16, fontWeight: 700, color: C.text }}>{title}</div>
+        <div style={{ padding: 20 }}>{children}</div>
+      </div>
+    </div>
+  );
+}
+
+function EmptyState({ icon, title, sub }) {
+  return (
+    <div style={{ textAlign: "center", padding: "60px 20px", color: C.textDim }}>
+      <div style={{ marginBottom: 12, opacity: 0.4 }}>{icon}</div>
+      <div style={{ fontFamily: font, fontSize: 15, fontWeight: 600, color: C.textMuted, marginBottom: 4 }}>{title}</div>
+      <div style={{ fontFamily: font, fontSize: 13 }}>{sub}</div>
+    </div>
+  );
+}
+
+function IngredientForm({ initial, folders, onSave, onCancel }) {
+  const [f, setF] = useState(initial || { name: "", rehydrationRatio: "", calPerG: "", fatPerG: "", sodiumPerG: "", carbPerG: "", fiberPerG: "", proteinPerG: "" });
+  // Fields you haven't touched keep their latest saved value, which another tab may have changed while this form was open.
+  const [opened] = useState(f);
+  const set = (k, v) => setF(p => ({ ...p, [k]: v }));
+  const valid = f.name.trim() && [f.rehydrationRatio, f.calPerG, f.fatPerG, f.sodiumPerG, f.carbPerG, f.fiberPerG, f.proteinPerG].every(v => v !== "" && !isNaN(v) && Number(v) >= 0) && Number(f.rehydrationRatio) > 0;
+  const fields = [
+    { key: "rehydrationRatio", label: "Rehydration Ratio", unit: "× water" },
+    { key: "calPerG", label: "Calories", unit: "per g" },
+    { key: "fatPerG", label: "Fat", unit: "g / g" },
+    { key: "sodiumPerG", label: "Sodium", unit: "mg / g" },
+    { key: "carbPerG", label: "Non-Fiber Carbs", unit: "g / g" },
+    { key: "fiberPerG", label: "Fiber", unit: "g / g" },
+    { key: "proteinPerG", label: "Protein", unit: "g / g" },
+  ];
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <Input label="Ingredient Name" value={f.name} onChange={e => set("name", e.target.value)} placeholder="e.g. Freeze-Dried Peas" style={{ borderRadius: 6 }} />
+      <FolderSelect value={f.folder || ""} folders={folders} onChange={v => set("folder", v)} />
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+        {fields.map(({ key, label, unit }) => <Input key={key} label={label} unit={unit} type="number" step="any" min="0" value={f[key]} onChange={e => set(key, e.target.value)} />)}
+      </div>
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 8 }}>
+        <Button onClick={onCancel}>Cancel</Button>
+        <Button variant="accent" disabled={!valid} onClick={() => {
+          const out = { ...f }; for (const k of Object.keys(out)) if (k !== "name" && k !== "id" && k !== "folder") out[k] = Number(out[k]);
+          for (const k of Object.keys(out)) if (initial && k in initial && out[k] === opened[k]) out[k] = initial[k];
+          const folder = initial && f.folder === opened.folder ? folderOf(initial) : matchName(folders, cleanTag(f.folder || ""));
+          onSave(withFolder(out, folder));
+        }}>Save</Button>
+      </div>
+    </div>
+  );
+}
+
+// --- Custom order ---
+// Every list is shown in the order it's saved in, so reordering just saves the
+// array in a new order (export/import keep it too).
+const sameOrder = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+function moveItem(list, from, to) { const next = [...list]; next.splice(to, 0, next.splice(from, 1)[0]); return next; }
+// Puts the entries of `subset` (e.g. the recipes a tag filter shows) into the
+// order of `nextSubset`, reusing their slots in `full`. Everything else stays put.
+function reorderSubset(full, subset, nextSubset, keyOf) {
+  const inSubset = new Set(subset.map(keyOf));
+  let k = 0;
+  return full.map(x => inSubset.has(keyOf(x)) ? nextSubset[k++] : x);
+}
+const srOnly = { position: "absolute", width: 1, height: 1, overflow: "hidden", clip: "rect(0 0 0 0)", whiteSpace: "nowrap" };
+
+// A list whose rows can be dragged into a new order by their handle (mouse or
+// touch), or moved with the arrow keys / Home / End while the handle has focus.
+// children(item, handle, dragging) renders one row; put `handle` somewhere in it.
+function SortableList({ items, keyOf, nameOf, onReorder, children }) {
+  const [drag, setDrag] = useState(null);   // { key, order } while dragging
+  const dragRef = useRef(null);             // the same, plus pointer y, for event handlers
+  const rowEls = useRef(new Map());         // key -> row element
+  const handleEls = useRef(new Map());      // key -> handle element
+  const refocus = useRef(null);
+  const [announcement, setAnnouncement] = useState("");
+  const keys = items.map(keyOf);
+  const byKey = new Map(items.map(x => [keyOf(x), x]));
+  const fullOrder = (order) => [...order.filter(k => byKey.has(k)), ...keys.filter(k => !order.includes(k))];
+  // While dragging, rows show in the order they'd land in if dropped now. The DOM
+  // keeps the saved order (CSS `order` does the rest) so the drag isn't interrupted.
+  const position = new Map((drag ? fullOrder(drag.order) : keys).map((k, i) => [k, i]));
+
+  // Moving a row with the keyboard can take focus off its handle; put it back.
+  useEffect(() => {
+    if (refocus.current == null) return;
+    handleEls.current.get(refocus.current)?.focus();
+    refocus.current = null;
+  });
+  useEffect(() => () => { // unmounted mid-drag
+    if (dragRef.current) { cancelAnimationFrame(dragRef.current.frame); document.body.style.userSelect = ""; }
+  }, []);
+  useEffect(() => {
+    if (!drag) return;
+    const onKey = (e) => { if (e.key === "Escape") finish(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drag?.key]);
+
+  const announce = (key, at) => setAnnouncement(`${nameOf(byKey.get(key))} moved to position ${at + 1} of ${keys.length}`);
+
+  // Slots the dragged row in after every other row whose middle is above the pointer.
+  const place = () => {
+    const st = dragRef.current; if (!st) return;
+    const others = st.order.filter(k => k !== st.key);
+    let at = 0;
+    for (const k of others) {
+      const r = rowEls.current.get(k)?.getBoundingClientRect();
+      if (r && st.y > r.top + r.height / 2) at++;
+    }
+    const next = [...others]; next.splice(at, 0, st.key);
+    if (!sameOrder(next, st.order)) { st.order = next; setDrag({ key: st.key, order: next }); }
+  };
+  // Scrolls the page while the pointer is held near the top or bottom edge.
+  const autoScroll = () => {
+    const st = dragRef.current; if (!st) return;
+    const edge = 60, h = window.innerHeight;
+    const speed = st.y < edge ? -(edge - st.y) / 3 : st.y > h - edge ? (st.y - (h - edge)) / 3 : 0;
+    if (speed) { window.scrollBy(0, speed); place(); }
+    st.frame = requestAnimationFrame(autoScroll);
+  };
+  const start = (e, key) => {
+    if (e.button !== 0 || dragRef.current) return;
+    e.preventDefault(); e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = { key, order: keys, y: e.clientY };
+    dragRef.current.frame = requestAnimationFrame(autoScroll);
+    document.body.style.userSelect = "none";
+    setDrag({ key, order: keys });
+  };
+  const finish = (commit) => {
+    const st = dragRef.current; if (!st) return;
+    dragRef.current = null;
+    cancelAnimationFrame(st.frame);
+    document.body.style.userSelect = "";
+    setDrag(null);
+    const final = fullOrder(st.order);
+    if (commit && !sameOrder(final, keys)) {
+      onReorder(final.map(k => byKey.get(k)));
+      announce(st.key, final.indexOf(st.key));
+    }
+  };
+  const onKeyDown = (e, key) => {
+    const from = keys.indexOf(key), last = keys.length - 1;
+    const to = { ArrowUp: from - 1, ArrowDown: from + 1, Home: 0, End: last }[e.key];
+    if (to === undefined || dragRef.current) return;
+    e.preventDefault(); e.stopPropagation();
+    if (to < 0 || to > last || to === from) return;
+    refocus.current = key;
+    onReorder(moveItem(items, from, to));
+    announce(key, to);
+  };
+
+  const handleFor = (key, item) => keys.length < 2 ? null : (
+    <button type="button" ref={el => el ? handleEls.current.set(key, el) : handleEls.current.delete(key)}
+      aria-label={`Reorder ${nameOf(item)}`} title="Drag to reorder (or focus and use the arrow keys)"
+      onClick={e => e.stopPropagation()}
+      onPointerDown={e => start(e, key)}
+      onPointerMove={e => { if (dragRef.current?.key !== key) return; dragRef.current.y = e.clientY; place(); }}
+      onPointerUp={() => finish(true)}
+      onPointerCancel={() => finish(false)}
+      onLostPointerCapture={() => finish(true)}
+      onKeyDown={e => onKeyDown(e, key)}
+      style={{ flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", alignSelf: "stretch", width: 22, margin: "-4px 0 -4px -8px", padding: 0, background: "none", border: "none", borderRadius: 4, color: drag?.key === key ? C.accent : C.textDim, cursor: drag?.key === key ? "grabbing" : "grab", touchAction: "none" }}>
+      {Icons.grip}
+    </button>
+  );
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column" }}>
+      {items.map(item => {
+        const key = keyOf(item);
+        const dragging = drag?.key === key;
+        return (
+          <div key={key} ref={el => el ? rowEls.current.set(key, el) : rowEls.current.delete(key)}
+            style={{ order: position.get(key), position: "relative", zIndex: dragging ? 1 : undefined }}>
+            {children(item, handleFor(key, item), dragging)}
+          </div>
+        );
+      })}
+      <div aria-live="polite" style={srOnly}>{announcement}</div>
+    </div>
+  );
+}
+
+function computeTotals(items, ingMap, scale = 1) {
+  let water = 0, cal = 0, fat = 0, sodium = 0, carb = 0, fiber = 0, protein = 0, dryWeight = 0;
+  for (const it of items) {
+    const ing = ingMap[it.ingredientId]; if (!ing) continue;
+    const g = it.grams * scale;
+    dryWeight += g; water += g * ing.rehydrationRatio; cal += g * ing.calPerG;
+    fat += g * ing.fatPerG; sodium += g * ing.sodiumPerG; carb += g * ing.carbPerG;
+    fiber += g * ing.fiberPerG; protein += g * ing.proteinPerG;
+  }
+  return { water, waterOz: water * GRAMS_TO_OZ, cal, fat, sodium, carb, fiber, protein, dryWeight, dryWeightOz: dryWeight * GRAMS_TO_OZ };
+}
+
+function printRecipeCard(recipe, ingMap, servings) {
+  const scale = servings / (recipe.servings || 1);
+  const items = recipe.items || [];
+  const t = computeTotals(items, ingMap, scale);
+  const rows = items.map(it => {
+    const ing = ingMap[it.ingredientId]; if (!ing) return "";
+    const g = it.grams * scale;
+    return `<tr><td style="padding:6px 10px;border-bottom:1px solid #ddd;font-weight:500">${ing.name}</td><td style="padding:6px 10px;border-bottom:1px solid #ddd;text-align:right;font-family:monospace">${g.toFixed(1)}g</td><td style="padding:6px 10px;border-bottom:1px solid #ddd;text-align:right;font-family:monospace">${(g * ing.rehydrationRatio).toFixed(0)}g</td><td style="padding:6px 10px;border-bottom:1px solid #ddd;text-align:right;font-family:monospace">${(g * ing.calPerG).toFixed(0)}</td></tr>`;
+  }).join("");
+  const html = `<!DOCTYPE html><html><head><title>${recipe.name} — TrailBag</title>
+<style>@media print{body{margin:0}.no-print{display:none!important}}body{font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;max-width:520px;margin:24px auto;color:#222;line-height:1.5}h1{font-size:22px;margin:0 0 4px;border-bottom:2px solid #222;padding-bottom:6px}.meta{font-size:13px;color:#666;margin-bottom:16px}.cards{display:flex;gap:10px;margin-bottom:16px}.sc{flex:1;border:1px solid #ccc;border-radius:8px;padding:10px;text-align:center}.sc .v{font-size:22px;font-weight:800;font-family:monospace}.sc .l{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#666;margin-top:2px}table{width:100%;border-collapse:collapse;font-size:13px;margin-bottom:16px}th{padding:6px 10px;text-align:left;border-bottom:2px solid #222;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#666}th:not(:first-child){text-align:right}.nut{display:grid;grid-template-columns:1fr 1fr;gap:4px 20px;font-size:13px;border-top:1px solid #ccc;padding-top:10px}.nut .r{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid #eee}.nut .r b{font-family:monospace}.pb{position:fixed;bottom:20px;right:20px;padding:10px 20px;background:#c97b3a;color:#fff;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer}</style></head><body>
+<button class="no-print pb" onclick="window.print()">Print</button>
+<h1>${recipe.name}</h1><div class="meta">${servings} serving${servings !== 1 ? "s" : ""} · TrailBag Recipe Card</div>
+<div class="cards"><div class="sc"><div class="v">${t.waterOz.toFixed(1)} oz</div><div class="l">Water Needed</div><div style="font-size:11px;color:#999;font-family:monospace">${t.water.toFixed(0)}g</div></div><div class="sc"><div class="v">${t.dryWeightOz.toFixed(1)} oz</div><div class="l">Dry Weight</div><div style="font-size:11px;color:#999;font-family:monospace">${t.dryWeight.toFixed(0)}g</div></div><div class="sc"><div class="v">${t.cal.toFixed(0)}</div><div class="l">Total Calories</div></div></div>
+<table><thead><tr><th>Ingredient</th><th>Dry</th><th>Water</th><th>Cal</th></tr></thead><tbody>${rows}</tbody></table>
+<div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:#666;margin-bottom:6px">Nutrition Totals</div>
+<div class="nut"><div class="r"><span>Calories</span><b>${t.cal.toFixed(1)} kcal</b></div><div class="r"><span>Fat</span><b>${t.fat.toFixed(1)} g</b></div><div class="r"><span>Sodium</span><b>${t.sodium.toFixed(1)} mg</b></div><div class="r"><span>Non-Fiber Carbs</span><b>${t.carb.toFixed(1)} g</b></div><div class="r"><span>Fiber</span><b>${t.fiber.toFixed(1)} g</b></div><div class="r"><span>Protein</span><b>${t.protein.toFixed(1)} g</b></div></div></body></html>`;
+  const w = window.open("", "_blank");
+  if (w) { w.document.write(html); w.document.close(); }
+}
+
+// --- Tags ---
+// Stored on each recipe as recipe.tags (an array of strings). Matching ignores case.
+const MAX_TAG_LENGTH = 30;
+const cleanTag = (t) => t.trim().replace(/\s+/g, " ").slice(0, MAX_TAG_LENGTH).trim();
+const tagKey = (t) => t.toLowerCase();
+const recipeTags = (r) => (Array.isArray(r.tags) ? r.tags : []);
+const hasAllTags = (r, tags) => { const own = new Set(recipeTags(r).map(tagKey)); return tags.every(t => own.has(tagKey(t))); };
+const compareNames = (a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
+const byName = (a, b) => compareNames(a.name, b.name);
+// One spelling of each name, A–Z.
+function uniqueNames(names) {
+  const byKey = new Map();
+  for (const t of names) if (!byKey.has(tagKey(t))) byKey.set(tagKey(t), t);
+  return [...byKey.values()].sort(compareNames);
+}
+// Every tag in use.
+const collectTags = (recipes) => uniqueNames(recipes.flatMap(recipeTags));
+// `name` in the spelling already used in `names`, if there is one.
+const matchName = (names, name) => names.find(x => tagKey(x) === tagKey(name)) ?? name;
+const tagChipStyle = (active) => ({
+  display: "inline-flex", alignItems: "center", gap: 4, fontFamily: font, fontSize: 12, fontWeight: 600, lineHeight: 1.2,
+  padding: "4px 9px", borderRadius: 999, border: `1px solid ${active ? C.accent : C.border}`,
+  background: active ? C.accentGlow : C.tag, color: active ? C.accent : C.tagText,
+});
+
+function TagEditor({ tags, allTags, onChange }) {
+  const [draft, setDraft] = useState("");
+  const own = new Set(tags.map(tagKey));
+  const query = tagKey(cleanTag(draft));
+  const suggestions = allTags.filter(t => !own.has(tagKey(t)) && tagKey(t).includes(query)).slice(0, 12);
+  const add = (parts) => {
+    const next = [...tags];
+    for (const part of parts) {
+      const t = cleanTag(part);
+      if (!t || next.some(x => tagKey(x) === tagKey(t))) continue;
+      next.push(allTags.find(x => tagKey(x) === tagKey(t)) ?? t); // reuse the existing spelling
+    }
+    setDraft("");
+    if (next.length !== tags.length) onChange(next);
+  };
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+        {tags.map(t => (
+          <span key={tagKey(t)} style={tagChipStyle(false)}>
+            {t}
+            <button type="button" aria-label={`Remove tag ${t}`} onClick={() => onChange(tags.filter(x => x !== t))}
+              style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", fontSize: 14, lineHeight: 1, padding: "0 0 0 2px" }}>×</button>
+          </span>
+        ))}
+        <input value={draft} onChange={e => setDraft(e.target.value)} placeholder="Add a tag…" aria-label="Add a tag"
+          onKeyDown={e => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); add(draft.split(",")); } }}
+          style={{ fontFamily: font, fontSize: 12, width: 130, padding: "5px 10px", background: C.bg, color: C.text, border: `1px solid ${C.border}`, borderRadius: 999, outline: "none" }} />
+        {cleanTag(draft) && <Button small variant="accent" onClick={() => add(draft.split(","))}>Add</Button>}
+      </div>
+      {suggestions.length > 0 && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 5, marginTop: 8 }}>
+          {suggestions.map(t => (
+            <button key={tagKey(t)} type="button" onClick={() => add([t])}
+              style={{ ...tagChipStyle(false), background: "transparent", borderStyle: "dashed", color: C.textMuted, cursor: "pointer" }}>+ {t}</button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TagFilter({ recipes, selected, onChange }) {
+  const allTags = collectTags(recipes);
+  if (allTags.length === 0) return null;
+  const selectedKeys = new Set(selected.map(tagKey));
+  return (
+    <div role="group" aria-label="Filter by tag" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, marginBottom: 14 }}>
+      {allTags.map(t => {
+        const active = selectedKeys.has(tagKey(t));
+        // How many recipes you'd see with this tag on. Tags that would leave none are disabled.
+        const count = recipes.filter(r => hasAllTags(r, active ? selected : [...selected, t])).length;
+        const disabled = !active && count === 0;
+        return (
+          <button key={tagKey(t)} type="button" aria-pressed={active} disabled={disabled}
+            onClick={() => onChange(active ? selected.filter(x => tagKey(x) !== tagKey(t)) : [...selected, t])}
+            style={{ ...tagChipStyle(active), cursor: disabled ? "default" : "pointer", opacity: disabled ? 0.4 : 1 }}>
+            {t} <span style={{ fontFamily: mono, fontSize: 10, opacity: 0.8 }}>{count}</span>
+          </button>
+        );
+      })}
+      {selected.length > 0 && <Button small variant="ghost" onClick={() => onChange([])}>Clear</Button>}
+    </div>
+  );
+}
+
+// --- Ingredient folders ---
+// Stored on each ingredient as ingredient.folder (a name; missing = no folder), so a
+// folder exists as long as something is in it. Names follow the same rules as tags.
+const folderOf = (i) => (typeof i.folder === "string" ? cleanTag(i.folder) : "");
+const collectFolders = (ingredients) => uniqueNames(ingredients.map(folderOf).filter(Boolean));
+function withFolder(ing, folder) {
+  if (ing.folder === (folder || undefined)) return ing;
+  const { folder: _old, ...rest } = ing;
+  return folder ? { ...rest, folder } : rest;
+}
+
+const NEW_FOLDER = "\n"; // can't clash with a folder name
+function FolderSelect({ value, folders, onChange }) {
+  const [naming, setNaming] = useState(false);
+  const options = uniqueNames([...folders, ...(value && !naming ? [value] : [])]);
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+      <label htmlFor="ingredient-folder" style={{ fontFamily: font, fontSize: 11, fontWeight: 600, color: C.textMuted, letterSpacing: "0.06em", textTransform: "uppercase" }}>Folder</label>
+      <select id="ingredient-folder" value={naming ? NEW_FOLDER : matchName(options, value)}
+        onChange={e => { const isNew = e.target.value === NEW_FOLDER; setNaming(isNew); onChange(isNew ? "" : e.target.value); }}
+        style={{ fontFamily: font, fontSize: 14, padding: "8px 10px", background: C.bg, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6 }}>
+        <option value="">No folder</option>
+        {options.map(name => <option key={tagKey(name)} value={name}>{name}</option>)}
+        <option value={NEW_FOLDER}>New folder…</option>
+      </select>
+      {naming && <Input aria-label="New folder name" value={value} maxLength={MAX_TAG_LENGTH} onChange={e => onChange(e.target.value)} placeholder="e.g. Proteins" autoFocus />}
+    </div>
+  );
+}
+
+// Creates a folder (folder = null), or renames one and changes what's in it.
+function FolderForm({ folder, ingredients, folders, onSave, onRemove, onCancel }) {
+  const [name, setName] = useState(folder ?? "");
+  // Only the boxes you changed, so changes from another tab aren't undone on save.
+  const [toggled, setToggled] = useState(() => new Map());
+  const sorted = useMemo(() => [...ingredients].sort(byName), [ingredients]);
+  const isIn = (i) => folder !== null && tagKey(folderOf(i)) === tagKey(folder);
+  const isOn = (i) => toggled.get(idKey(i)) ?? isIn(i);
+  const count = sorted.filter(isOn).length;
+  const cleaned = cleanTag(name);
+  const taken = folders.find(x => tagKey(x) === tagKey(cleaned) && (folder === null || tagKey(x) !== tagKey(folder)));
+  const valid = cleaned && !taken && count > 0;
+  const save = () => { if (valid) onSave(cleaned, toggled); };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <Input label="Folder Name" value={name} maxLength={MAX_TAG_LENGTH} onChange={e => setName(e.target.value)} onKeyDown={e => e.key === "Enter" && save()} placeholder="e.g. Proteins" autoFocus={folder === null} />
+      {taken && <ErrorText>You already have a folder called “{taken}”.</ErrorText>}
+      <div style={{ maxHeight: "min(44vh, 380px)", overflowY: "auto", background: C.bg, border: `1px solid ${C.border}`, borderRadius: 8 }}>
+        <PickerSection title="Ingredients in this folder" items={sorted} isOn={isOn}
+          tagFor={i => folderOf(i) && !isIn(i) ? { text: `in ${folderOf(i)}`, color: C.textMuted } : null}
+          onToggle={id => setToggled(m => new Map(m).set(id, !isOn(sorted.find(i => idKey(i) === id))))}
+          onToggleAll={() => setToggled(new Map(sorted.map(i => [idKey(i), count !== sorted.length])))} />
+      </div>
+      {count === 0 && <div style={{ fontSize: 12, color: C.textMuted }}>Check at least one ingredient to put in the folder.</div>}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        {folder !== null && <Button variant="danger" onClick={onRemove} title="Its ingredients are kept">Remove folder</Button>}
+        <div style={{ flex: 1 }} />
+        <Button onClick={onCancel}>Cancel</Button>
+        <Button variant="accent" disabled={!valid} onClick={save}>{folder === null ? "Create" : "Save"}</Button>
+      </div>
+    </div>
+  );
+}
+
+// Which folders are closed is remembered per browser, not saved with your data.
+const CLOSED_FOLDERS_KEY = "bp-closed-folders";
+function readClosedFolders() {
+  try { const keys = JSON.parse(localStorage.getItem(CLOSED_FOLDERS_KEY)); return new Set(Array.isArray(keys) ? keys : []); } catch { return new Set(); }
+}
+
+function IngredientList({ ingredients, folders, onReorder, onEdit, onDelete, onEditFolder }) {
+  const [closed, setClosed] = useState(readClosedFolders);
+  const toggle = (key) => {
+    const next = new Set(closed); next.has(key) ? next.delete(key) : next.add(key);
+    setClosed(next);
+    try { localStorage.setItem(CLOSED_FOLDERS_KEY, JSON.stringify([...next])); } catch {}
+  };
+  const rows = (items) => (
+    <SortableList items={items} keyOf={idKey} nameOf={i => i.name} onReorder={next => onReorder(items, next)}>
+      {(ing, handle, dragging) => (
+        <div style={{ background: C.card, borderRadius: 10, border: `1px solid ${dragging ? C.accent : C.border}`, boxShadow: dragging ? "0 8px 24px rgba(0,0,0,0.45)" : "none", padding: "12px 16px", marginBottom: 8, display: "flex", alignItems: "center", gap: 10 }}>
+          {handle}
+          <div style={{ flex: 1 }}>
+            <div style={{ fontFamily: font, fontSize: 14, fontWeight: 600 }}>{ing.name}</div>
+            <div style={{ fontFamily: mono, fontSize: 11, color: C.textDim, marginTop: 3, display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <span style={{ color: C.blue }}>×{ing.rehydrationRatio} H₂O</span>
+              <span style={{ color: C.accent }}>{ing.calPerG} cal/g</span>
+              <span>P {ing.proteinPerG}g</span>
+              <span>F {ing.fatPerG}g</span>
+              <span>C {ing.carbPerG}g</span>
+            </div>
+          </div>
+          <Button small variant="ghost" onClick={() => onEdit(ing.id)}>{Icons.edit}</Button>
+          <Button small variant="ghost" onClick={() => onDelete(ing.id)} style={{ color: C.red }}>{Icons.trash}</Button>
+        </div>
+      )}
+    </SortableList>
+  );
+  if (folders.length === 0) return rows(ingredients);
+  // Folders A–Z, then everything that isn't in one.
+  return [...folders, ""].map(name => {
+    const key = tagKey(name);
+    const items = ingredients.filter(i => tagKey(folderOf(i)) === key);
+    if (items.length === 0) return null;
+    const open = !closed.has(key);
+    return (
+      <section key={key} aria-label={name || "No folder"} style={{ marginBottom: 14 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
+          <button type="button" aria-expanded={open} onClick={() => toggle(key)}
+            style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 8, padding: "6px 4px", background: "none", border: "none", color: C.text, cursor: "pointer", textAlign: "left" }}>
+            <span style={{ display: "flex", color: C.textMuted, transform: open ? "none" : "rotate(-90deg)", transition: "transform 0.15s" }}>{Icons.chevron}</span>
+            {name && <span style={{ display: "flex", color: C.accent }}>{Icons.folder}</span>}
+            <span style={{ fontFamily: font, fontSize: 14, fontWeight: 700, color: name ? C.text : C.textMuted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{name || "No folder"}</span>
+            <span style={{ fontFamily: mono, fontSize: 11, color: C.textMuted }}>{items.length}</span>
+          </button>
+          {name && <Button small variant="ghost" aria-label={`Edit folder ${name}`} title="Rename or change what's inside" onClick={() => onEditFolder(name)}>{Icons.edit}</Button>}
+        </div>
+        {open && <div style={{ paddingLeft: name ? 14 : 0 }}>{rows(items)}</div>}
+      </section>
+    );
+  });
+}
+
+function RecipeDetail({ recipe, ingredients, allTags, onBack, onUpdate, onDelete }) {
+  const [addingIngredient, setAddingIngredient] = useState(false);
+  const [selectedIngId, setSelectedIngId] = useState("");
+  const [grams, setGrams] = useState("");
+  const [editing, setEditing] = useState(null);
+  const [editName, setEditName] = useState(false);
+  const [nameVal, setNameVal] = useState(recipe.name);
+  const [viewServings, setViewServings] = useState(recipe.servings || 1);
+
+  useEffect(() => { setViewServings(recipe.servings || 1); }, [recipe.servings]);
+
+  const ingMap = useMemo(() => Object.fromEntries(ingredients.map(i => [i.id, i])), [ingredients]);
+  const items = recipe.items || [];
+  // Stable row keys, so reordering and editing follow the ingredient rather than its position.
+  const itemRows = useMemo(() => { const keys = itemKeys(items); return items.map((it, i) => ({ it, i, key: keys[i] })); }, [items]);
+  const baseServings = recipe.servings || 1;
+  const scale = viewServings / baseServings;
+  const totals = useMemo(() => computeTotals(items, ingMap, scale), [items, ingMap, scale]);
+
+  const addItem = () => {
+    if (!selectedIngId || !grams || isNaN(grams) || Number(grams) <= 0) return;
+    onUpdate({ ...recipe, items: [...items, { ingredientId: selectedIngId, grams: Number(grams) }] });
+    setSelectedIngId(""); setGrams(""); setAddingIngredient(false);
+  };
+  const removeItem = (idx) => onUpdate({ ...recipe, items: items.filter((_, i) => i !== idx) });
+  const saveEdit = (idx) => {
+    if (!editing || isNaN(editing.grams) || Number(editing.grams) <= 0) return;
+    onUpdate({ ...recipe, items: items.map((it, i) => i === idx ? { ...it, grams: Number(editing.grams) } : it) });
+    setEditing(null);
+  };
+  const saveName = () => { if (nameVal.trim()) onUpdate({ ...recipe, name: nameVal.trim() }); setEditName(false); };
+  const saveBaseServings = (val) => { onUpdate({ ...recipe, servings: Math.max(1, parseInt(val) || 1) }); };
+  const availableIngs = ingredients.filter(i => !items.some(it => it.ingredientId === i.id)).sort(byName);
+  const calPerOz = totals.dryWeightOz > 0 ? totals.cal / totals.dryWeightOz : 0;
+
+  const nutrientBar = (label, value, unit, color) => (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", padding: "6px 0", borderBottom: `1px solid ${C.border}` }}>
+      <span style={{ fontFamily: font, fontSize: 13, color: C.textMuted }}>{label}</span>
+      <span style={{ fontFamily: mono, fontSize: 14, fontWeight: 600, color }}>{value.toFixed(1)} <span style={{ fontSize: 11, color: C.textDim }}>{unit}</span></span>
+    </div>
+  );
+
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 24, flexWrap: "wrap" }}>
+        <Button variant="ghost" onClick={onBack} small>{Icons.back} Back</Button>
+        <div style={{ flex: 1 }} />
+        <Button variant="ghost" small onClick={() => printRecipeCard(recipe, ingMap, viewServings)} style={{ color: C.blue }}>{Icons.print} Print</Button>
+        <Button variant="danger" small onClick={() => onDelete(recipe.id)}>{Icons.trash} Delete</Button>
+      </div>
+
+      <div style={{ marginBottom: 16 }}>
+        {editName ? (
+          <div style={{ display: "flex", gap: 8 }}>
+            <input value={nameVal} onChange={e => setNameVal(e.target.value)} onKeyDown={e => e.key === "Enter" && saveName()}
+              autoFocus style={{ fontFamily: font, fontSize: 24, fontWeight: 800, background: C.bg, color: C.text, border: `1px solid ${C.accent}`, borderRadius: 6, padding: "4px 10px", flex: 1 }} />
+            <Button variant="accent" small onClick={saveName}>Save</Button>
+          </div>
+        ) : (
+          <div style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }} onClick={() => { setEditName(true); setNameVal(recipe.name); }}>
+            <h1 style={{ fontFamily: font, fontSize: 24, fontWeight: 800, color: C.text, margin: 0 }}>{recipe.name}</h1>
+            <span style={{ color: C.textDim, opacity: 0.5 }}>{Icons.edit}</span>
+          </div>
+        )}
+      </div>
+
+      <TagEditor tags={recipeTags(recipe)} allTags={allTags} onChange={(tags) => onUpdate({ ...recipe, tags })} />
+
+      <div style={{ background: `linear-gradient(135deg, ${C.green}18, ${C.green}06)`, border: `1px solid ${C.green}44`, borderRadius: 10, padding: "12px 16px", marginBottom: 16, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <span style={{ color: C.green, display: "flex", alignItems: "center", gap: 6 }}>
+          {Icons.servings}
+          <span style={{ fontFamily: font, fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em" }}>Servings</span>
+        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <button onClick={() => setViewServings(Math.max(1, viewServings - 1))} style={{ width: 28, height: 28, borderRadius: 6, border: `1px solid ${C.green}66`, background: "transparent", color: C.green, fontSize: 18, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700 }}>−</button>
+          <span style={{ fontFamily: mono, fontSize: 20, fontWeight: 800, color: C.text, minWidth: 28, textAlign: "center" }}>{viewServings}</span>
+          <button onClick={() => setViewServings(viewServings + 1)} style={{ width: 28, height: 28, borderRadius: 6, border: `1px solid ${C.green}66`, background: "transparent", color: C.green, fontSize: 18, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700 }}>+</button>
+        </div>
+        {scale !== 1 && <span style={{ fontFamily: mono, fontSize: 11, color: C.textDim }}>×{scale.toFixed(2)} from base</span>}
+        {viewServings !== baseServings && <Button small variant="ghost" onClick={() => setViewServings(baseServings)} style={{ color: C.green, marginLeft: "auto" }}>Reset</Button>}
+        <div style={{ width: "100%", display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+          <span style={{ fontFamily: font, fontSize: 11, color: C.textDim }}>Base servings:</span>
+          <input type="number" min="1" value={baseServings} onChange={e => saveBaseServings(e.target.value)}
+            style={{ fontFamily: mono, fontSize: 12, width: 48, padding: "3px 6px", background: C.bg, color: C.text, border: `1px solid ${C.border}`, borderRadius: 4, textAlign: "center" }} />
+        </div>
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10, marginBottom: 20 }}>
+        <div style={{ background: `linear-gradient(135deg, ${C.blue}22, ${C.blue}08)`, border: `1px solid ${C.blue}44`, borderRadius: 10, padding: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 5, marginBottom: 6, color: C.blue }}>{Icons.water} <span style={{ fontFamily: font, fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em" }}>Water</span></div>
+          <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: C.text }}>{totals.waterOz.toFixed(1)} <span style={{ fontSize: 12, color: C.textMuted }}>oz</span></div>
+          <div style={{ fontFamily: mono, fontSize: 11, color: C.textDim }}>{totals.water.toFixed(0)}g</div>
+        </div>
+        <div style={{ background: `linear-gradient(135deg, ${C.accent}22, ${C.accent}08)`, border: `1px solid ${C.accent}44`, borderRadius: 10, padding: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 5, marginBottom: 6, color: C.accent }}>{Icons.bag} <span style={{ fontFamily: font, fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em" }}>Dry Wt</span></div>
+          <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: C.text }}>{totals.dryWeightOz.toFixed(1)} <span style={{ fontSize: 12, color: C.textMuted }}>oz</span></div>
+          <div style={{ fontFamily: mono, fontSize: 11, color: C.textDim }}>{totals.dryWeight.toFixed(0)}g</div>
+        </div>
+        <div style={{ background: `linear-gradient(135deg, ${C.gold}22, ${C.gold}08)`, border: `1px solid ${C.gold}44`, borderRadius: 10, padding: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 5, marginBottom: 6, color: C.gold }}>{Icons.fire} <span style={{ fontFamily: font, fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em" }}>Cal/oz</span></div>
+          <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: C.text }}>{calPerOz.toFixed(0)}</div>
+          <div style={{ fontFamily: mono, fontSize: 11, color: C.textDim }}>{totals.cal.toFixed(0)} kcal total</div>
+        </div>
+      </div>
+
+      <div style={{ background: C.card, borderRadius: 10, border: `1px solid ${C.border}`, padding: 16, marginBottom: 20 }}>
+        <div style={{ fontFamily: font, fontSize: 12, fontWeight: 700, color: C.textDim, textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 10 }}>
+          Nutrition Totals{scale !== 1 ? ` (${viewServings} servings)` : ""}
+        </div>
+        {nutrientBar("Calories", totals.cal, "kcal", C.accent)}
+        {nutrientBar("Fat", totals.fat, "g", C.tagText)}
+        {nutrientBar("Sodium", totals.sodium, "mg", C.red)}
+        {nutrientBar("Non-Fiber Carbs", totals.carb, "g", C.blue)}
+        {nutrientBar("Fiber", totals.fiber, "g", C.green)}
+        {nutrientBar("Protein", totals.protein, "g", "#c9a05b")}
+      </div>
+
+      <div style={{ background: C.card, borderRadius: 10, border: `1px solid ${C.border}`, overflow: "hidden", marginBottom: 16 }}>
+        <div style={{ padding: "12px 16px", borderBottom: `1px solid ${C.border}`, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <span style={{ fontFamily: font, fontSize: 12, fontWeight: 700, color: C.textDim, textTransform: "uppercase", letterSpacing: "0.08em" }}>Ingredients ({items.length})</span>
+          <Button small variant="accent" onClick={() => setAddingIngredient(true)} disabled={availableIngs.length === 0}>{Icons.plus} Add</Button>
+        </div>
+        {items.length === 0 ? <EmptyState icon={Icons.bag} title="No ingredients yet" sub="Add ingredients to build your recipe" /> : (
+          <SortableList items={itemRows} keyOf={r => r.key} nameOf={r => ingMap[r.it.ingredientId]?.name ?? "ingredient"}
+            onReorder={next => { setEditing(null); onUpdate({ ...recipe, items: next.map(r => r.it) }); }}>
+          {({ it, i: idx, key }, handle, dragging) => {
+          const ing = ingMap[it.ingredientId]; if (!ing) return null;
+          const g = it.grams * scale;
+          const isEditing = editing?.key === key;
+          return (
+            <div style={{ padding: "10px 16px", borderBottom: `1px solid ${C.border}`, display: "flex", alignItems: "center", gap: 10, background: dragging ? C.surfaceHover : C.card, boxShadow: dragging ? "0 6px 20px rgba(0,0,0,0.4)" : "none" }}>
+              {handle}
+              <div style={{ flex: 1 }}>
+                <div style={{ fontFamily: font, fontSize: 14, fontWeight: 600, color: C.text }}>{ing.name}</div>
+                <div style={{ fontFamily: mono, fontSize: 11, color: C.textDim, marginTop: 2 }}>
+                  {(g * ing.calPerG).toFixed(0)} cal · {(g * ing.rehydrationRatio).toFixed(0)}g water · {(g * ing.proteinPerG).toFixed(1)}g protein
+                </div>
+              </div>
+              {isEditing ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <input type="number" value={editing.grams} onChange={e => setEditing({ ...editing, grams: e.target.value })} onKeyDown={e => e.key === "Enter" && saveEdit(idx)}
+                    autoFocus style={{ fontFamily: mono, fontSize: 13, width: 60, padding: "4px 6px", background: C.bg, color: C.text, border: `1px solid ${C.accent}`, borderRadius: 4, textAlign: "right" }} />
+                  <span style={{ fontFamily: mono, fontSize: 11, color: C.textDim }}>g</span>
+                  <Button small variant="accent" onClick={() => saveEdit(idx)}>✓</Button>
+                  <Button small variant="ghost" onClick={() => setEditing(null)}>✕</Button>
+                </div>
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ fontFamily: mono, fontSize: 14, fontWeight: 700, color: C.accent }}>{scale === 1 ? `${it.grams}g` : `${g.toFixed(1)}g`}</span>
+                  {scale !== 1 && <span style={{ fontFamily: mono, fontSize: 10, color: C.textDim }}>(base {it.grams}g)</span>}
+                  <Button small variant="ghost" onClick={() => setEditing({ key, grams: it.grams })}>{Icons.edit}</Button>
+                  <Button small variant="ghost" onClick={() => removeItem(idx)} style={{ color: C.red }}>{Icons.trash}</Button>
+                </div>
+              )}
+            </div>
+          );
+          }}
+          </SortableList>
+        )}
+      </div>
+
+      <Modal open={addingIngredient} onClose={() => setAddingIngredient(false)} title="Add Ingredient to Recipe" width={360}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label style={{ fontFamily: font, fontSize: 11, fontWeight: 600, color: C.textMuted, letterSpacing: "0.06em", textTransform: "uppercase" }}>Ingredient</label>
+            <select value={selectedIngId} onChange={e => setSelectedIngId(e.target.value)}
+              style={{ fontFamily: font, fontSize: 14, padding: "8px 10px", background: C.bg, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6 }}>
+              <option value="">Select...</option>
+              {availableIngs.map(i => <option key={i.id} value={i.id}>{i.name}</option>)}
+            </select>
+          </div>
+          <Input label="Amount (dry, per base serving)" unit="grams" type="number" min="0" step="any" value={grams} onChange={e => setGrams(e.target.value)} />
+          {selectedIngId && grams > 0 && ingMap[selectedIngId] && (
+            <div style={{ fontFamily: mono, fontSize: 12, color: C.blue, background: `${C.blue}15`, padding: "8px 10px", borderRadius: 6 }}>
+              Water: {(Number(grams) * ingMap[selectedIngId].rehydrationRatio).toFixed(1)}g · Cal: {(Number(grams) * ingMap[selectedIngId].calPerG).toFixed(0)}
+            </div>
+          )}
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <Button onClick={() => setAddingIngredient(false)}>Cancel</Button>
+            <Button variant="accent" disabled={!selectedIngId || !grams || Number(grams) <= 0} onClick={addItem}>Add</Button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+function EfficiencyRankings({ recipes, ingMap, onSelect }) {
+  const ranked = useMemo(() => {
+    return recipes
+      .map(r => { const t = computeTotals(r.items || [], ingMap); return { ...r, totals: t, calPerOz: t.dryWeightOz > 0 ? t.cal / t.dryWeightOz : 0, proteinPerOz: t.dryWeightOz > 0 ? t.protein / t.dryWeightOz : 0 }; })
+      .filter(r => r.totals.dryWeight > 0)
+      .sort((a, b) => b.calPerOz - a.calPerOz);
+  }, [recipes, ingMap]);
+
+  if (ranked.length === 0) return <EmptyState icon={Icons.fire} title="No recipes to rank" sub="Add ingredients to your recipes to see efficiency rankings" />;
+  const medalColors = [C.gold, C.silver, C.bronze];
+  const maxCal = ranked[0]?.calPerOz || 1;
+
+  return (
+    <div>
+      <div style={{ fontFamily: font, fontSize: 12, color: C.textDim, marginBottom: 14, lineHeight: 1.5 }}>
+        Recipes ranked by caloric density — calories per ounce of dry weight. Higher = more energy per ounce of pack weight.
+      </div>
+      {ranked.map((r, i) => {
+        const barW = Math.max(8, (r.calPerOz / maxCal) * 100);
+        const medal = i < 3 ? medalColors[i] : null;
+        return (
+          <div key={r.id} onClick={() => onSelect(r.id)} style={{ background: C.card, borderRadius: 10, border: `1px solid ${medal ? medal + "55" : C.border}`, padding: "12px 16px", marginBottom: 8, position: "relative", overflow: "hidden", cursor: "pointer", transition: "border-color 0.15s" }}
+            onMouseEnter={e => e.currentTarget.style.borderColor = medal || C.accent} onMouseLeave={e => e.currentTarget.style.borderColor = medal ? medal + "55" : C.border}>
+            <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${barW}%`, background: medal ? medal + "12" : C.accent + "08", transition: "width 0.3s" }} />
+            <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 12 }}>
+              <span style={{ fontFamily: mono, fontSize: 14, fontWeight: 800, color: medal || C.textDim, minWidth: 28, textAlign: "center" }}>
+                {i === 0 ? "🥇" : i === 1 ? "🥈" : i === 2 ? "🥉" : `#${i + 1}`}
+              </span>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontFamily: font, fontSize: 14, fontWeight: 600, color: C.text }}>{r.name}</div>
+                <div style={{ fontFamily: mono, fontSize: 11, color: C.textDim, marginTop: 2 }}>
+                  {r.totals.cal.toFixed(0)} cal · {r.totals.dryWeightOz.toFixed(1)} oz · {r.proteinPerOz.toFixed(1)}g prot/oz
+                </div>
+              </div>
+              <div style={{ textAlign: "right" }}>
+                <div style={{ fontFamily: mono, fontSize: 20, fontWeight: 800, color: medal || C.accent }}>{r.calPerOz.toFixed(0)}</div>
+                <div style={{ fontFamily: font, fontSize: 10, color: C.textDim, textTransform: "uppercase", letterSpacing: "0.06em" }}>cal/oz</div>
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function ErrorText({ children }) {
+  if (!children) return null;
+  return <div role="alert" style={{ fontFamily: font, fontSize: 13, color: "#e8a090", background: `${C.red}22`, border: `1px solid ${C.red}55`, borderRadius: 6, padding: "8px 10px" }}>{children}</div>;
+}
+
+function AuthScreen({ registrationOpen, notice, onAuthed, onUseLocal }) {
+  const [mode, setMode] = useState("login");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const isNew = mode === "register";
+
+  const submit = async (e) => {
+    e.preventDefault(); setError("");
+    if (isNew && password !== confirm) { setError("Passwords don't match."); return; }
+    setBusy(true);
+    try {
+      const { user } = await api(isNew ? "register" : "login", { username: username.trim(), password });
+      await onAuthed(user.username);
+    } catch (err) { setError(err.message); setBusy(false); }
+  };
+
+  const switchMode = (m) => { setMode(m); setError(""); setConfirm(""); };
+  const tabStyle = (active) => ({ flex: 1, padding: "10px 0", fontFamily: font, fontSize: 12, fontWeight: 700, letterSpacing: "0.04em", textTransform: "uppercase", background: "transparent", border: "none", cursor: "pointer", color: active ? C.accent : C.textDim, borderBottom: `2px solid ${active ? C.accent : "transparent"}` });
+
+  return (
+    <div style={{ fontFamily: font, background: C.bg, color: C.text, minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+      <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet" />
+      <div style={{ width: "100%", maxWidth: 380 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 24 }}>
+          <span style={{ color: C.accent }}>{Icons.mountain}</span>
+          <h1 style={{ fontSize: 24, fontWeight: 800, margin: 0, letterSpacing: "-0.02em" }}>Trail<span style={{ color: C.accent }}>Bag</span></h1>
+        </div>
+        <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, overflow: "hidden" }}>
+          {registrationOpen && (
+            <div style={{ display: "flex", borderBottom: `1px solid ${C.border}` }}>
+              <button type="button" style={tabStyle(!isNew)} onClick={() => switchMode("login")}>Sign in</button>
+              <button type="button" style={tabStyle(isNew)} onClick={() => switchMode("register")}>Create account</button>
+            </div>
+          )}
+          <form onSubmit={submit} style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
+            {notice && <div style={{ fontSize: 13, color: C.tagText, background: C.tag, borderRadius: 6, padding: "8px 10px" }}>{notice}</div>}
+            <Input label="Username" name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={e => setUsername(e.target.value)} required autoFocus />
+            <Input label="Password" name="password" type="password" autoComplete={isNew ? "new-password" : "current-password"} value={password} onChange={e => setPassword(e.target.value)} required />
+            {isNew && <Input label="Confirm password" name="confirm" type="password" autoComplete="new-password" value={confirm} onChange={e => setConfirm(e.target.value)} required />}
+            {isNew && <div style={{ fontSize: 12, color: C.textDim, marginTop: -6 }}>3–32 characters for the username (letters, numbers, _ . -). At least 8 for the password.</div>}
+            <ErrorText>{error}</ErrorText>
+            <Button type="submit" variant="accent" disabled={busy || !username || !password} style={{ justifyContent: "center", padding: "10px 16px" }}>
+              {busy ? "One moment…" : isNew ? "Create account" : "Sign in"}
+            </Button>
+          </form>
+        </div>
+        <div style={{ textAlign: "center", marginTop: 16 }}>
+          <Button variant="ghost" small onClick={onUseLocal}>Continue without an account</Button>
+          <div style={{ fontSize: 12, color: C.textDim, marginTop: 4 }}>Your recipes stay in this browser only.</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AccountModal({ open, onClose, username, saveState, onRetry, onSignOut }) {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [msg, setMsg] = useState(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { if (!open) { setCurrent(""); setNext(""); setMsg(null); } }, [open]);
+
+  const changePassword = async (e) => {
+    e.preventDefault(); setBusy(true); setMsg(null);
+    try { await api("password", { current, next }); setCurrent(""); setNext(""); setMsg({ ok: true, text: "Password changed. Other devices were signed out." }); }
+    catch (err) { setMsg({ ok: false, text: err.message }); }
+    setBusy(false);
+  };
+
+  const status = { saving: ["Saving…", C.textMuted], saved: ["All changes saved", C.green], error: ["Couldn't save your latest changes", C.red] }[saveState];
+  return (
+    <Modal open={open} onClose={onClose} title="Account" width={400}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+        <div>
+          <div style={{ fontSize: 13, color: C.textMuted }}>Signed in as</div>
+          <div style={{ fontSize: 18, fontWeight: 700 }}>{username}</div>
+          <div style={{ fontSize: 12, color: status[1], marginTop: 4, display: "flex", alignItems: "center", gap: 8 }}>
+            {status[0]}{saveState === "error" && <Button small onClick={onRetry}>Retry</Button>}
+          </div>
+        </div>
+        <form onSubmit={changePassword} style={{ display: "flex", flexDirection: "column", gap: 10, borderTop: `1px solid ${C.border}`, paddingTop: 16 }}>
+          <div style={{ fontSize: 13, fontWeight: 700 }}>Change password</div>
+          <input type="text" name="username" autoComplete="username" value={username} readOnly hidden />
+          <Input label="Current password" type="password" autoComplete="current-password" value={current} onChange={e => setCurrent(e.target.value)} required />
+          <Input label="New password" type="password" autoComplete="new-password" value={next} onChange={e => setNext(e.target.value)} required minLength={8} />
+          {msg && (msg.ok ? <div style={{ fontSize: 13, color: C.green }}>{msg.text}</div> : <ErrorText>{msg.text}</ErrorText>)}
+          <div><Button type="submit" disabled={busy || !current || next.length < 8}>{busy ? "Saving…" : "Update password"}</Button></div>
+        </form>
+        <div style={{ display: "flex", justifyContent: "space-between", borderTop: `1px solid ${C.border}`, paddingTop: 16 }}>
+          <Button variant="danger" onClick={onSignOut}>Sign out</Button>
+          <Button onClick={onClose}>Close</Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// --- Page URLs ---
+// Pages have real paths: /recipes, /recipes/<id>, /ingredients, /rankings.
+// The .htaccess file next to this one sends them all to index.html.
+// Opened as a local file there's no server to do that, so URLs look like #/recipes instead.
+const SECTIONS = ["recipes", "ingredients", "rankings"];
+const ABOUT_URL = "https://trailbag.camp/about";
+const USE_HASH = location.protocol === "file:";
+// The folder the app is served from: "/" at app.trailbag.camp, "/trailbag/" if it's in a subfolder.
+const BASE_PATH = USE_HASH ? "" : location.pathname.replace(new RegExp(`(?<=/)(?:index\\.html|(?:${SECTIONS.join("|")})(?:/.*)?)$`), "").replace(/([^/])$/, "$1/");
+// Links from before the switch (…/#/recipes/abc) still work.
+if (!USE_HASH && location.hash.startsWith("#/")) history.replaceState(null, "", BASE_PATH + location.hash.slice(2));
+// The current page as "recipes/abc?tag=Dinner".
+const currentRoute = () => USE_HASH ? location.hash.replace(/^#\/?/, "") : location.pathname.slice(BASE_PATH.length) + location.search;
+function parseRoute(route) {
+  const [path, query = ""] = route.split("?");
+  const [section, rawId] = path.split("/");
+  const tab = SECTIONS.includes(section) ? section : "recipes";
+  if (!rawId || tab === "rankings") return { tab, id: null, tags: new URLSearchParams(query).getAll("tag").map(cleanTag).filter(Boolean) };
+  try { return { tab, id: decodeURIComponent(rawId), tags: [] }; } catch { return { tab, id: rawId, tags: [] }; }
+}
+// Tag filters appear on the two list pages, e.g. recipes?tag=Dinner&tag=Vegan
+function routeFor(tab, id = null, tags = []) {
+  if (id != null) return `${tab}/${encodeURIComponent(id)}`;
+  const query = tab !== "ingredients" && tags.length > 0 ? `?${new URLSearchParams(tags.map(t => ["tag", t]))}` : "";
+  return `${tab}${query}`;
+}
+const routeHref = (route) => USE_HASH ? `#/${route}` : BASE_PATH + route;
+
+function NotFound({ kind, onBack }) {
+  return (
+    <div>
+      <Button variant="ghost" onClick={onBack} small>{Icons.back} Back</Button>
+      <EmptyState icon={Icons.bag} title={`${kind} not found`} sub="It may have been deleted, or it may belong to another account." />
+    </div>
+  );
+}
+
+// --- Import / export selection ---
+const idKey = (x) => String(x.id);
+const plural = (n, word) => `${n} ${word}${n !== 1 ? "s" : ""}`;
+const isNamedEntry = (x) => !!x && typeof x === "object" && x.id != null && typeof x.name === "string";
+const isValidRecipe = (r) => isNamedEntry(r)
+  && (r.items == null || (Array.isArray(r.items) && r.items.every(it => !!it && typeof it === "object")))
+  && (r.tags == null || (Array.isArray(r.tags) && r.tags.every(t => typeof t === "string")));
+function withCleanTags(r) {
+  if (r.tags == null) return r;
+  const byKey = new Map();
+  for (const raw of r.tags) { const t = cleanTag(raw); if (t && !byKey.has(tagKey(t))) byKey.set(tagKey(t), t); }
+  return { ...r, tags: [...byKey.values()] };
+}
+const uniqueById = (list) => [...new Map(list.map(x => [idKey(x), x])).values()];
+// Incoming entries replace ones with the same id (in place); new ones are added at the end.
+function mergeById(current, incoming) {
+  const byId = new Map(incoming.map(x => [idKey(x), x]));
+  const existing = new Set(current.map(idKey));
+  return [...current.map(x => byId.get(idKey(x)) ?? x), ...incoming.filter(x => !existing.has(idKey(x)))];
+}
+
+function Checkbox({ indeterminate, ...props }) {
+  const ref = useRef(null);
+  useEffect(() => { ref.current.indeterminate = !!indeterminate; });
+  return <input ref={ref} type="checkbox" style={{ width: 15, height: 15, flexShrink: 0, accentColor: C.accent, cursor: props.disabled ? "default" : "pointer" }} {...props} />;
+}
+
+function PickerSection({ title, items, isOn, tagFor, isLocked, lockAll, onToggle, onToggleAll }) {
+  if (items.length === 0) return null;
+  const count = items.filter(isOn).length;
+  return (
+    <div>
+      <label style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px", position: "sticky", top: 0, background: C.bg, zIndex: 1, cursor: lockAll ? "default" : "pointer" }}>
+        <Checkbox checked={count === items.length} indeterminate={count > 0 && count < items.length} disabled={lockAll} onChange={onToggleAll} />
+        <span style={{ flex: 1, fontSize: 11, fontWeight: 700, color: C.textMuted, letterSpacing: "0.06em", textTransform: "uppercase" }}>{title}</span>
+        <span style={{ fontFamily: mono, fontSize: 11, color: C.textMuted }}>{count}/{items.length}</span>
+      </label>
+      {items.map(item => {
+        const locked = !!isLocked?.(item);
+        const tag = tagFor(item, locked);
+        return (
+          <label key={idKey(item)} style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 8px", cursor: locked ? "default" : "pointer" }}>
+            <Checkbox checked={isOn(item)} disabled={locked} onChange={() => onToggle(idKey(item))} />
+            <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: isOn(item) ? C.text : C.textMuted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{item.name}</span>
+            {tag && <span style={{ flexShrink: 0, fontFamily: mono, fontSize: 10, color: tag.color }}>{tag.text}</span>}
+          </label>
+        );
+      })}
+    </div>
+  );
+}
+
+function TransferPicker({ mode, fileName, ingredients, recipes, current, onCancel, onConfirm }) {
+  const isImport = mode === "import";
+  const [recipeIds, setRecipeIds] = useState(() => new Set(recipes.map(idKey)));
+  const [ingIds, setIngIds] = useState(() => new Set(ingredients.map(idKey)));
+  // What's already in the library. Only matters when importing.
+  const [have] = useState(() => ({
+    ingredients: new Map(isImport ? current.ingredients.map(x => [idKey(x), x]) : []),
+    recipes: new Map(isImport ? current.recipes.map(x => [idKey(x), x]) : []),
+  }));
+
+  // Ingredients a checked recipe can't work without: they're in this list and
+  // (when importing) not already in the library.
+  const lockedIngs = useMemo(() => {
+    const available = new Set(ingredients.map(idKey));
+    const out = new Set();
+    for (const r of recipes) {
+      if (!recipeIds.has(idKey(r))) continue;
+      for (const it of r.items || []) {
+        const id = String(it.ingredientId);
+        if (available.has(id) && !have.ingredients.has(id)) out.add(id);
+      }
+    }
+    return out;
+  }, [recipes, ingredients, recipeIds, have]);
+
+  const isRecipeOn = (r) => recipeIds.has(idKey(r));
+  const isIngOn = (i) => ingIds.has(idKey(i)) || lockedIngs.has(idKey(i));
+  const chosenRecipes = recipes.filter(isRecipeOn);
+  const chosenIngs = ingredients.filter(isIngOn);
+  const total = recipes.length + ingredients.length;
+  const chosen = chosenRecipes.length + chosenIngs.length;
+
+  const setAll = (on) => {
+    setRecipeIds(new Set(on ? recipes.map(idKey) : []));
+    setIngIds(new Set(on ? ingredients.map(idKey) : []));
+  };
+  const flip = (set, id) => { const next = new Set(set); next.has(id) ? next.delete(id) : next.add(id); return next; };
+  const replaceTag = (map) => (item) => {
+    const mine = map.get(idKey(item));
+    return mine && JSON.stringify(mine) !== JSON.stringify(item) ? { text: "replaces yours", color: C.gold } : null;
+  };
+  const recipeTag = replaceTag(have.recipes);
+  const ingTag = replaceTag(have.ingredients);
+
+  if (total === 0) return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div style={{ fontSize: 13, color: C.textMuted }}>{isImport ? "This file has no recipes or ingredients." : "You don't have any recipes or ingredients to export yet."}</div>
+      <div style={{ display: "flex", justifyContent: "flex-end" }}><Button onClick={onCancel}>Close</Button></div>
+    </div>
+  );
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      {isImport && <div style={{ fontFamily: mono, fontSize: 12, color: C.textMuted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{fileName}</div>}
+      <div style={{ fontSize: 13, color: C.textMuted, lineHeight: 1.45 }}>
+        {isImport ? "Checked items are added to your library. Nothing else is removed." : "Ingredients used by a checked recipe are always included."}
+      </div>
+      <label style={{ display: "flex", alignItems: "center", gap: 10, padding: "0 8px", fontSize: 13, fontWeight: 600, cursor: "pointer" }}>
+        <Checkbox checked={chosen === total} indeterminate={chosen > 0 && chosen < total} onChange={() => setAll(chosen !== total)} />
+        {chosen === total ? "Uncheck all" : "Check all"}
+      </label>
+      <div style={{ maxHeight: "min(48vh, 420px)", overflowY: "auto", background: C.bg, border: `1px solid ${C.border}`, borderRadius: 8 }}>
+        <PickerSection title="Recipes" items={recipes} isOn={isRecipeOn} tagFor={recipeTag}
+          onToggle={id => setRecipeIds(s => flip(s, id))}
+          onToggleAll={() => setRecipeIds(new Set(chosenRecipes.length === recipes.length ? [] : recipes.map(idKey)))} />
+        <PickerSection title="Ingredients" items={ingredients} isOn={isIngOn}
+          isLocked={i => lockedIngs.has(idKey(i))}
+          lockAll={lockedIngs.size === ingredients.length}
+          tagFor={(i, locked) => locked ? { text: "needed by recipe", color: C.textMuted } : ingTag(i)}
+          onToggle={id => setIngIds(s => flip(s, id))}
+          onToggleAll={() => setIngIds(new Set(chosenIngs.length === ingredients.length ? [] : ingredients.map(idKey)))} />
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <span style={{ flex: 1, minWidth: 0, fontSize: 12, color: C.textMuted }}>{plural(chosenRecipes.length, "recipe")}, {plural(chosenIngs.length, "ingredient")}</span>
+        <Button onClick={onCancel}>Cancel</Button>
+        <Button variant="accent" disabled={chosen === 0} onClick={() => onConfirm({ ingredients: chosenIngs, recipes: chosenRecipes })}>
+          {isImport ? <>{Icons.upload} Import</> : <>{Icons.download} Export</>}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function App() {
+  // session.status: "checking" | "auth" (show sign-in) | "user" (signed in) | "local" (browser-only)
+  const [session, setSession] = useState({ status: "checking" });
+  const [serverAvailable, setServerAvailable] = useState(false);
+  const [registrationOpen, setRegistrationOpen] = useState(true);
+  const [authNotice, setAuthNotice] = useState("");
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [saveState, setSaveState] = useState("saved");
+  const sessionRef = useRef(session); sessionRef.current = session;
+  const sync = useRef(newSync(null)); // see newSync
+  const syncLoop = useRef(null);      // promise of the sync currently running, if any
+  const retryTimer = useRef(null);
+  const failing = useRef(false);
+  const channel = useRef(null);       // tells this browser's other tabs that something was saved
+  const localBase = useRef(pickData(null)); // without an account: what this browser's storage last held
+  // The URL decides which page is showing.
+  const [route, setRoute] = useState(() => parseRoute(currentRoute()));
+  const { tab } = route;
+  // The last tag filter, kept while you visit a recipe or the Ingredients tab.
+  const tagFilterRef = useRef(route.tags);
+  const applyRoute = (next) => {
+    if (next.id == null && next.tab !== "ingredients") tagFilterRef.current = next.tags;
+    setRoute(next);
+  };
+  const go = (nextTab, id = null, { replace = false, tags = tagFilterRef.current } = {}) => {
+    const next = routeFor(nextTab, id, tags);
+    applyRoute(parseRoute(next));
+    const href = routeHref(next);
+    if (USE_HASH) { if (replace) window.location.replace(href); else window.location.hash = href; }
+    else if (replace) history.replaceState(null, "", href);
+    else if (href !== location.pathname + location.search) history.pushState(null, "", href);
+  };
+  const setTagFilter = (tags) => go(route.tab, null, { tags, replace: true });
+  useEffect(() => {
+    // Back / Forward.
+    const onNavigate = () => {
+      applyRoute(parseRoute(currentRoute()));
+      // Dialogs without their own URL shouldn't stay open over a different page.
+      setNewIngOpen(false); setFolderModal(null); setRecipeModal(false); setTransfer(null); setAccountOpen(false);
+    };
+    const event = USE_HASH ? "hashchange" : "popstate";
+    window.addEventListener(event, onNavigate);
+    return () => window.removeEventListener(event, onNavigate);
+  }, []);
+  const [ingredients, setIngredients] = useState([]);
+  const [recipes, setRecipes] = useState([]);
+  const [loaded, setLoaded] = useState(false);
+  const [newIngOpen, setNewIngOpen] = useState(false);
+  const [folderModal, setFolderModal] = useState(null); // { folder } while open; folder = null for a new one
+  const [recipeModal, setRecipeModal] = useState(false);
+  const [newRecipeName, setNewRecipeName] = useState("");
+
+  const dataRef = useRef({ ingredients: [], recipes: [] });
+  const showData = ({ ingredients: ings, recipes: recs }) => { dataRef.current = { ingredients: ings, recipes: recs }; setIngredients(ings); setRecipes(recs); setLoaded(true); };
+
+  const enterLocalMode = () => {
+    const local = pickData(readLocalData());
+    localBase.current = local;
+    showData(local);
+    setSession({ status: "local" });
+  };
+
+  // Called after a successful sign-in or sign-up.
+  const enterAccount = async (username) => {
+    const { data } = await api("data", undefined, { user: username });
+    const s = sync.current = newSync(data);
+    failing.current = false;
+    sessionRef.current = { status: "user", username };
+    // An empty account starts with whatever is saved in this browser.
+    const local = data ? null : readLocalData();
+    let next = pickData(data || local);
+    // Add changes made in this browser that never reached the server (e.g. a tab was
+    // closed while offline). If the same thing was also changed elsewhere, that wins.
+    const landed = new Set([s.synced.rev, ...(data?.history || [])]);
+    let skipped = false;
+    for (const b of takeBackups(username)) {
+      if (landed.has(b.rev)) continue;
+      const base = (b.baseRevs || []).includes(s.synced.rev) ? s.synced : b.base;
+      if (base) next = mergeData(base, next, pickData(b)); else skipped = true;
+    }
+    if (skipped) showToast("Your account was updated elsewhere, so older unsaved changes from this browser were skipped.", "error");
+    if (local?.hadData) showToast(`Copied ${plural(local.recipes.length, "recipe")} from this browser to your account`);
+    showData(next);
+    if (!data || !sameData(next, s.synced)) { markUnsaved(); runSync(); } else setSaveState("saved");
+    setLocalMode(false); setAuthNotice("");
+    setSession({ status: "user", username });
+  };
+
+  useEffect(() => {
+    (async () => {
+      let me = null;
+      try { me = await api("me"); } catch {}
+      if (!me || !("user" in me)) { enterLocalMode(); return; } // no server (e.g. opened as a local file)
+      setServerAvailable(true);
+      setRegistrationOpen(me.registrationOpen !== false);
+      if (me.user) {
+        try { await enterAccount(me.user.username); return; }
+        catch { setAuthNotice("Couldn't load your recipes. Please sign in again."); }
+      }
+      if (getLocalMode()) enterLocalMode(); else setSession({ status: "auth" });
+    })();
+  }, []);
+
+  // Notes that this tab has changes the server doesn't. They're backed up in the
+  // browser right away, so a reload can never lose them.
+  const backUpUnsaved = () => {
+    const s = sync.current;
+    writeBackup(sessionRef.current.username, s.unsaved && { ...dataRef.current, rev: s.unsaved, base: pickData(s.synced), baseRevs: baseRevsOf(s) });
+  };
+  const markUnsaved = () => { sync.current.unsaved = uid(); backUpUnsaved(); setSaveState("saving"); };
+
+  const nextPayload = (s) => {
+    const payload = { ...dataRef.current, rev: s.unsaved };
+    s.sent = [...s.sent.filter(p => p.rev !== payload.rev), payload].slice(-MAX_SENT);
+    return payload;
+  };
+
+  // Combines what the server has now with what this tab is showing.
+  const absorb = (s, data) => {
+    const theirs = { ...pickData(data), rev: data.rev ?? null };
+    // If one of our unanswered saves did go through, our changes are measured from that one.
+    const landed = new Set([theirs.rev, ...(data.history || [])]);
+    const base = [...s.sent].reverse().find(p => landed.has(p.rev)) ?? s.synced;
+    const merged = mergeData(base, dataRef.current, theirs);
+    s.synced = theirs; s.sent = [];
+    if (!sameData(merged, dataRef.current)) showData(merged);
+    if (sameData(merged, theirs)) { s.unsaved = null; backUpUnsaved(); } else markUnsaved();
+  };
+
+  // Sends unsaved changes and fetches other tabs' changes. Only one sync runs at a
+  // time; changes made meanwhile are sent as soon as it finishes (only the newest is sent).
+  const runSync = () => {
+    clearTimeout(retryTimer.current);
+    if (syncLoop.current) return syncLoop.current;
+    const s = sync.current, { username } = sessionRef.current;
+    const isCurrent = () => sync.current === s; // false once signed out
+    syncLoop.current = (async () => {
+      await null; // so the cleanup below always runs after syncLoop.current is set
+      while (isCurrent() && (s.unsaved || s.pull)) {
+        const rev = s.unsaved;
+        try {
+          if (rev) {
+            const payload = nextPayload(s);
+            s.unsaved = null;
+            await api("data", { ...payload, baseRevs: baseRevsOf(s) }, { user: username });
+            channel.current?.postMessage("saved");
+            failing.current = false;
+            if (!isCurrent()) break;
+            s.synced = payload; s.sent = [];
+            backUpUnsaved(); // clears the backup, or updates it if there are newer changes
+          } else {
+            s.pull = false;
+            const { data } = await api("data", undefined, { user: username });
+            if (data && isCurrent()) absorb(s, data);
+          }
+        } catch (e) {
+          if (!isCurrent()) break;
+          if (e.status === 409 && e.data) { failing.current = false; absorb(s, e.data); continue; } // someone else saved first: merge, then try again
+          if (e.status === 401) {
+            // Keep the browser backup: it's restored when this same user signs back in.
+            const unsaved = rev || s.unsaved;
+            sync.current = newSync(null); failing.current = false;
+            showToast(unsaved ? "You were signed out. Sign in again to finish saving." : "You were signed out.", "error");
+            setAuthNotice(unsaved ? "Your session ended. Sign in again — your unsaved changes will be restored." : "You were signed out, or another tab signed in to a different account.");
+            sessionRef.current = { status: "auth" }; setSession({ status: "auth" });
+            break;
+          }
+          if (!rev) continue; // couldn't check for changes; we'll look again later
+          s.unsaved = s.unsaved ?? rev;
+          if (!failing.current) showToast("Couldn't save to the server. Retrying…", "error");
+          failing.current = true;
+          setSaveState("error");
+          retryTimer.current = setTimeout(runSync, 5000);
+          break;
+        }
+      }
+      syncLoop.current = null;
+      if (isCurrent()) { if (!failing.current) setSaveState("saved"); }
+      else if (sessionRef.current.status === "user") runSync(); // signed in again meanwhile
+    })();
+    return syncLoop.current;
+  };
+
+  // Without an account: pick up what other tabs saved in this browser.
+  const refreshLocal = () => {
+    const stored = readStoredData(); if (!stored) return;
+    const merged = mergeData(localBase.current, dataRef.current, stored);
+    localBase.current = stored;
+    if (!sameData(merged, dataRef.current)) showData(merged);
+  };
+
+  // Keep open tabs up to date: when another tab saves, and whenever this one is
+  // looked at again (which also picks up changes from other devices).
+  useEffect(() => {
+    const syncNow = () => {
+      if (document.visibilityState === "hidden") return;
+      checkForChanges();
+    };
+    const checkForChanges = () => {
+      const { status } = sessionRef.current;
+      if (status === "user") { sync.current.pull = true; runSync(); }
+      else if (status === "local") refreshLocal();
+    };
+    const onStorage = (e) => { if (sessionRef.current.status === "local" && (e.key === "bp-ingredients" || e.key === "bp-recipes")) refreshLocal(); };
+    if (window.BroadcastChannel) { channel.current = new BroadcastChannel("trailbag"); channel.current.onmessage = checkForChanges; }
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", syncNow);
+    window.addEventListener("pageshow", syncNow);
+    window.addEventListener("online", syncNow);
+    document.addEventListener("visibilitychange", syncNow);
+    return () => {
+      channel.current?.close(); channel.current = null;
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", syncNow);
+      window.removeEventListener("pageshow", syncNow);
+      window.removeEventListener("online", syncNow);
+      document.removeEventListener("visibilitychange", syncNow);
+    };
+  }, []);
+
+  useEffect(() => {
+    // Last-moment save when leaving the page. If it doesn't make it, the browser
+    // backup is restored on the next visit.
+    const onLeave = () => {
+      const s = sync.current, { status, username } = sessionRef.current;
+      if (status !== "user" || !s.unsaved) return;
+      const payload = nextPayload(s);
+      api("data", { ...payload, baseRevs: baseRevsOf(s) }, { keepalive: true, user: username }).catch(() => {});
+    };
+    const onBeforeUnload = (e) => { if (failing.current) { e.preventDefault(); e.returnValue = ""; } };
+    window.addEventListener("pagehide", onLeave);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => { window.removeEventListener("pagehide", onLeave); window.removeEventListener("beforeunload", onBeforeUnload); };
+  }, []);
+
+  // Saves what's in dataRef.
+  const persist = () => {
+    if (sessionRef.current.status === "user") { markUnsaved(); runSync(); return; }
+    // Another tab may have saved since this one last looked, so add to that instead of replacing it.
+    const stored = readStoredData();
+    const merged = stored ? mergeData(localBase.current, dataRef.current, stored) : dataRef.current;
+    try {
+      localStorage.setItem("bp-ingredients", JSON.stringify(merged.ingredients)); localStorage.setItem("bp-recipes", JSON.stringify(merged.recipes));
+      localBase.current = merged;
+      if (!sameData(merged, dataRef.current)) showData(merged);
+    } catch (e) { console.error("Storage error:", e); showToast("Couldn't save in this browser. Its storage may be full or blocked.", "error"); }
+  };
+
+  const signOut = async () => {
+    await runSync();
+    if (sessionRef.current.status !== "user") return; // the session had already ended
+    if ((sync.current.unsaved || failing.current) && !confirm("Your latest changes haven't been saved yet. Sign out anyway?")) return;
+    clearTimeout(retryTimer.current);
+    writeBackup(session.username, null);
+    try { localStorage.removeItem(CLOSED_FOLDERS_KEY); } catch {}
+    sync.current = newSync(null); failing.current = false;
+    sessionRef.current = { status: "auth" };
+    try { await api("logout", {}); } catch {}
+    channel.current?.postMessage("signed out");
+    setAccountOpen(false); dataRef.current = { ingredients: [], recipes: [] }; setIngredients([]); setRecipes([]); go("recipes", null, { replace: true, tags: [] }); setLoaded(false);
+    setAuthNotice(""); setSession({ status: "auth" });
+  };
+
+  const goToSignIn = () => { setLocalMode(false); setAuthNotice(""); setSession({ status: "auth" }); };
+
+  // Every change goes through updateData, which always works from the latest
+  // ingredients + recipes (dataRef) so two changes in a row can't overwrite each other.
+  const updateData = (ings, recs) => {
+    dataRef.current = { ingredients: ings, recipes: recs };
+    setIngredients(ings); setRecipes(recs); persist();
+  };
+  const updateIngredients = (next) => updateData(next, dataRef.current.recipes);
+  const updateRecipes = (next) => updateData(dataRef.current.ingredients, next);
+
+  const saveIngredient = (ing) => {
+    const ings = dataRef.current.ingredients;
+    if (ing.id) updateIngredients(ings.map(i => i.id === ing.id ? ing : i));
+    else updateIngredients([...ings, { ...ing, id: uid() }]);
+    closeIngredient();
+  };
+  const closeIngredient = () => { setNewIngOpen(false); if (route.id != null) go("ingredients"); };
+  const deleteIngredient = (id) => {
+    const { ingredients: ings, recipes: recs } = dataRef.current;
+    updateData(
+      ings.filter(i => i.id !== id),
+      recs.map(r => ({ ...r, items: (r.items || []).filter(it => it.ingredientId !== id) })),
+    );
+  };
+  const saveFolder = (oldName, name, toggled) => {
+    updateIngredients(dataRef.current.ingredients.map(i => {
+      const wasIn = oldName !== null && tagKey(folderOf(i)) === tagKey(oldName);
+      if (toggled.get(idKey(i)) ?? wasIn) return withFolder(i, name);
+      return wasIn ? withFolder(i, "") : i;
+    }));
+    setFolderModal(null);
+  };
+  const removeFolder = (name) => {
+    updateIngredients(dataRef.current.ingredients.map(i => tagKey(folderOf(i)) === tagKey(name) ? withFolder(i, "") : i));
+    setFolderModal(null);
+    showToast(`Removed folder “${name}”. Its ingredients were kept.`);
+  };
+  const createRecipe = () => {
+    if (!newRecipeName.trim()) return;
+    const r = { id: uid(), name: newRecipeName.trim(), items: [], servings: 1 };
+    updateRecipes([...dataRef.current.recipes, r]); setNewRecipeName(""); setRecipeModal(false); go("recipes", r.id);
+  };
+  const updateRecipe = (u) => updateRecipes(dataRef.current.recipes.map(r => r.id === u.id ? u : r));
+  // Replaces the history entry so Back doesn't land on the deleted recipe.
+  const deleteRecipe = (id) => { updateRecipes(dataRef.current.recipes.filter(r => r.id !== id)); go("recipes", null, { replace: true }); };
+
+  const fileInputRef = useRef(null);
+  const [toast, setToast] = useState(null);
+  const showToast = (msg, type = "success") => { setToast({ msg, type }); setTimeout(() => setToast(null), 3000); };
+
+  // The open import/export picker: { mode, fileName?, ingredients, recipes }
+  const [transfer, setTransfer] = useState(null);
+
+  const exportSelection = (picked) => {
+    const isEverything = picked.ingredients.length === dataRef.current.ingredients.length && picked.recipes.length === dataRef.current.recipes.length;
+    const blob = new Blob([JSON.stringify(picked, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url;
+    a.download = `trailbag-${isEverything ? "backup" : "export"}-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click(); URL.revokeObjectURL(url);
+    showToast(`Exported ${plural(picked.recipes.length, "recipe")} & ${plural(picked.ingredients.length, "ingredient")}`);
+  };
+  const importSelection = (picked) => {
+    const { ingredients: ings, recipes: recs } = dataRef.current;
+    // Imported tags take the spelling you already use ("dinner" becomes "Dinner").
+    const spelling = new Map(collectTags(recs).map(t => [tagKey(t), t]));
+    const incoming = picked.recipes.map(r => r.tags ? { ...r, tags: r.tags.map(t => spelling.get(tagKey(t)) ?? t) } : r);
+    updateData(mergeById(ings, picked.ingredients), mergeById(recs, incoming)); if (route.id != null) go(route.tab);
+    showToast(`Imported ${plural(picked.recipes.length, "recipe")} & ${plural(picked.ingredients.length, "ingredient")}`);
+  };
+  const readImportFile = (e) => {
+    const file = e.target.files?.[0]; if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const data = JSON.parse(ev.target.result);
+        if (!Array.isArray(data.ingredients) || !Array.isArray(data.recipes) || !data.ingredients.every(isNamedEntry) || !data.recipes.every(isValidRecipe)) { showToast("Invalid file format", "error"); return; }
+        // Ingredients you already have stay in their folder if the file doesn't give one.
+        const mine = dataRef.current.ingredients, folders = collectFolders(mine);
+        const current = new Map(mine.map(i => [idKey(i), folderOf(i)]));
+        const ings = uniqueById(data.ingredients).map(i => withFolder(i, matchName(folders, folderOf(i)) || current.get(idKey(i))));
+        setTransfer({ mode: "import", fileName: file.name, ingredients: ings, recipes: uniqueById(data.recipes).map(withCleanTags) });
+      } catch { showToast("Failed to parse file", "error"); }
+    };
+    reader.readAsText(file); e.target.value = "";
+  };
+
+  if (session.status === "auth") return (
+    <>
+      <AuthScreen registrationOpen={registrationOpen} notice={authNotice} onAuthed={enterAccount} onUseLocal={() => { setLocalMode(true); enterLocalMode(); }} />
+      {toast && <div style={{ position: "fixed", bottom: 24, left: "50%", transform: "translateX(-50%)", zIndex: 2000, fontFamily: font, fontSize: 13, fontWeight: 600, padding: "10px 20px", borderRadius: 8, background: toast.type === "error" ? C.red : C.green, color: "#fff" }}>{toast.msg}</div>}
+    </>
+  );
+  if (session.status === "checking" || !loaded) return <div style={{ fontFamily: font, color: C.textMuted, display: "flex", alignItems: "center", justifyContent: "center", height: "100vh", background: C.bg }}>Loading…</div>;
+
+  const activeR = tab === "recipes" && route.id != null ? recipes.find(r => idKey(r) === route.id) : undefined;
+  const editingIng = tab === "ingredients" && route.id != null ? ingredients.find(i => idKey(i) === route.id) : undefined;
+  const allTags = collectTags(recipes);
+  const folders = collectFolders(ingredients);
+  // Tags in the URL that no recipe uses anymore are ignored.
+  const activeTags = route.tags.map(t => allTags.find(x => tagKey(x) === tagKey(t))).filter(Boolean);
+  const activeTagKeys = new Set(activeTags.map(tagKey));
+  const visibleRecipes = recipes.filter(r => hasAllTags(r, activeTags));
+  const ingMap = Object.fromEntries(ingredients.map(i => [i.id, i]));
+
+  return (
+    <div style={{ fontFamily: font, background: C.bg, color: C.text, minHeight: "100vh" }}>
+      <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet" />
+
+      <div style={{ padding: "16px 24px", borderBottom: `1px solid ${C.border}`, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10, background: `linear-gradient(180deg, ${C.surface} 0%, ${C.bg} 100%)` }}>
+        <span style={{ color: C.accent }}>{Icons.mountain}</span>
+        <h1 style={{ fontSize: 18, fontWeight: 800, margin: 0, letterSpacing: "-0.02em" }}>Trail<span style={{ color: C.accent }}>Bag</span></h1>
+        <span style={{ fontSize: 11, color: C.textDim, fontWeight: 500, marginLeft: 4, marginTop: 2 }}>Backpacking Recipes</span>
+        <div style={{ flex: 1 }} />
+        <a href={ABOUT_URL} style={{ fontFamily: font, fontSize: 12, fontWeight: 600, color: C.textMuted, textDecoration: "none", padding: "5px 10px" }}>About</a>
+        <Button small variant="ghost" onClick={() => fileInputRef.current?.click()} style={{ color: C.textMuted }}>{Icons.upload} Import</Button>
+        <Button small variant="ghost" onClick={() => setTransfer({ mode: "export", ingredients, recipes })} style={{ color: C.textMuted }}>{Icons.download} Export</Button>
+        <input ref={fileInputRef} type="file" accept=".json" onChange={readImportFile} style={{ display: "none" }} />
+        {session.status === "user" && (
+          <Button small onClick={() => setAccountOpen(true)} title={saveState === "error" ? "Couldn't save — click for details" : saveState === "saving" ? "Saving…" : "All changes saved"}>
+            <span style={{ width: 7, height: 7, borderRadius: "50%", background: saveState === "error" ? C.red : saveState === "saving" ? C.textDim : C.green }} />
+            {Icons.user} {session.username}
+          </Button>
+        )}
+        {session.status === "local" && serverAvailable && <Button small variant="accent" onClick={goToSignIn}>{Icons.user} Sign in</Button>}
+      </div>
+
+      {toast && <div style={{ position: "fixed", bottom: 24, left: "50%", transform: "translateX(-50%)", zIndex: 2000, fontFamily: font, fontSize: 13, fontWeight: 600, padding: "10px 20px", borderRadius: 8, background: toast.type === "error" ? C.red : C.green, color: "#fff", boxShadow: "0 8px 32px rgba(0,0,0,0.4)" }}>{toast.msg}</div>}
+
+      <div style={{ display: "flex", borderBottom: `1px solid ${C.border}` }}>
+        {[["recipes", "Recipes"], ["ingredients", "Ingredients"], ["rankings", "Rankings"]].map(([key, label]) => (
+          <a key={key} href={routeHref(routeFor(key, null, tagFilterRef.current))} aria-current={tab === key ? "page" : undefined}
+            onClick={e => { if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return; e.preventDefault(); go(key); }}
+            style={{ flex: 1, padding: "12px 0", fontFamily: font, fontSize: 13, fontWeight: 700, textAlign: "center", textDecoration: "none", cursor: "pointer", color: tab === key ? C.accent : C.textDim, borderBottom: tab === key ? `2px solid ${C.accent}` : "2px solid transparent", letterSpacing: "0.04em", textTransform: "uppercase" }}>
+            {label}
+          </a>
+        ))}
+      </div>
+
+      <div style={{ maxWidth: 640, margin: "0 auto", padding: "20px 16px" }}>
+        {tab === "recipes" && route.id == null && (
+          <div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+              <span style={{ fontSize: 13, color: C.textDim }}>{activeTags.length > 0 ? `${visibleRecipes.length} of ${plural(recipes.length, "recipe")}` : plural(recipes.length, "recipe")}</span>
+              <Button variant="accent" onClick={() => setRecipeModal(true)}>{Icons.plus} New Recipe</Button>
+            </div>
+            <TagFilter recipes={recipes} selected={activeTags} onChange={setTagFilter} />
+            {recipes.length === 0 ? <EmptyState icon={Icons.fire} title="No recipes yet" sub="Create your first backpacking meal" />
+              : visibleRecipes.length === 0 ? <EmptyState icon={Icons.fire} title="No recipes match" sub="No recipe has all of the selected tags" />
+              : <SortableList items={visibleRecipes} keyOf={idKey} nameOf={r => r.name}
+                  onReorder={next => updateRecipes(reorderSubset(dataRef.current.recipes, visibleRecipes, next, idKey))}>
+              {(r, handle, dragging) => {
+              const t = computeTotals(r.items || [], ingMap);
+              const cpo = t.dryWeightOz > 0 ? t.cal / t.dryWeightOz : 0;
+              return (
+                <div onClick={() => go("recipes", r.id)} style={{ background: C.card, borderRadius: 10, border: `1px solid ${dragging ? C.accent : C.border}`, boxShadow: dragging ? "0 8px 24px rgba(0,0,0,0.45)" : "none", padding: 16, marginBottom: 10, cursor: "pointer", transition: "border-color 0.15s", display: "flex", gap: 10 }}
+                  onMouseEnter={e => e.currentTarget.style.borderColor = C.accent} onMouseLeave={e => { if (!dragging) e.currentTarget.style.borderColor = C.border; }}>
+                  {handle}
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                    <div style={{ fontFamily: font, fontSize: 16, fontWeight: 700, marginBottom: 6 }}>{r.name}</div>
+                    {(r.servings || 1) > 1 && <span style={{ fontFamily: mono, fontSize: 11, color: C.green }}>{r.servings} servings</span>}
+                  </div>
+                  <div style={{ fontFamily: mono, fontSize: 12, color: C.textDim, display: "flex", gap: 14, flexWrap: "wrap" }}>
+                    <span>{(r.items || []).length} ing.</span>
+                    <span style={{ color: C.accent }}>{t.cal.toFixed(0)} cal</span>
+                    <span style={{ color: C.blue }}>{t.waterOz.toFixed(1)} oz water</span>
+                    <span>{t.dryWeightOz.toFixed(1)} oz dry</span>
+                    <span style={{ color: C.gold }}>{cpo.toFixed(0)} cal/oz</span>
+                  </div>
+                  {recipeTags(r).length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 5, marginTop: 10 }}>
+                      {recipeTags(r).map(t => <span key={tagKey(t)} style={tagChipStyle(activeTagKeys.has(tagKey(t)))}>{t}</span>)}
+                    </div>
+                  )}
+                  </div>
+                </div>
+              );
+              }}
+              </SortableList>}
+          </div>
+        )}
+
+        {tab === "recipes" && activeR && <RecipeDetail key={idKey(activeR)} recipe={activeR} ingredients={ingredients} allTags={allTags} onBack={() => go("recipes")} onUpdate={updateRecipe} onDelete={deleteRecipe} />}
+        {tab === "recipes" && route.id != null && !activeR && <NotFound kind="Recipe" onBack={() => go("recipes")} />}
+
+        {tab === "ingredients" && route.id != null && !editingIng && <NotFound kind="Ingredient" onBack={() => go("ingredients")} />}
+        {tab === "ingredients" && (route.id == null || editingIng) && (
+          <div>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 16 }}>
+              <span style={{ flex: 1, fontSize: 13, color: C.textDim, whiteSpace: "nowrap" }}>{plural(ingredients.length, "ingredient")}</span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <Button disabled={ingredients.length === 0} onClick={() => setFolderModal({ folder: null })}>{Icons.folder} New Folder</Button>
+                <Button variant="accent" onClick={() => setNewIngOpen(true)}>{Icons.plus} New Ingredient</Button>
+              </div>
+            </div>
+            {ingredients.length === 0 ? <EmptyState icon={Icons.bag} title="No ingredients" sub="Add ingredients to use in recipes" /> : (
+              <IngredientList ingredients={ingredients} folders={folders} onEdit={id => go("ingredients", id)} onDelete={deleteIngredient}
+                onEditFolder={folder => setFolderModal({ folder })}
+                onReorder={(items, next) => updateIngredients(reorderSubset(dataRef.current.ingredients, items, next, idKey))} />
+            )}
+          </div>
+        )}
+
+        {tab === "rankings" && (
+          <>
+            <TagFilter recipes={recipes} selected={activeTags} onChange={setTagFilter} />
+            <EfficiencyRankings recipes={visibleRecipes} ingMap={ingMap} onSelect={(id) => go("recipes", id)} />
+          </>
+        )}
+      </div>
+
+      <Modal open={newIngOpen || !!editingIng} onClose={closeIngredient} title={editingIng ? "Edit Ingredient" : "New Ingredient"}>
+        <IngredientForm key={editingIng ? idKey(editingIng) : "new"} initial={editingIng} folders={folders} onSave={saveIngredient} onCancel={closeIngredient} />
+      </Modal>
+      <Modal open={folderModal !== null} onClose={() => setFolderModal(null)} title={folderModal?.folder == null ? "New Folder" : "Edit Folder"} width={400}>
+        {folderModal && <FolderForm folder={folderModal.folder} ingredients={ingredients} folders={folders} onCancel={() => setFolderModal(null)}
+          onSave={(name, toggled) => saveFolder(folderModal.folder, name, toggled)} onRemove={() => removeFolder(folderModal.folder)} />}
+      </Modal>
+      <Modal open={transfer !== null} onClose={() => setTransfer(null)} title={transfer?.mode === "import" ? "Choose what to import" : "Choose what to export"}>
+        {transfer && <TransferPicker {...transfer} current={dataRef.current} onCancel={() => setTransfer(null)}
+          onConfirm={(picked) => { (transfer.mode === "import" ? importSelection : exportSelection)(picked); setTransfer(null); }} />}
+      </Modal>
+      <AccountModal open={accountOpen} onClose={() => setAccountOpen(false)} username={session.username} saveState={saveState} onRetry={() => { setSaveState("saving"); runSync(); }} onSignOut={signOut} />
+      <Modal open={recipeModal} onClose={() => setRecipeModal(false)} title="New Recipe" width={360}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <Input label="Recipe Name" value={newRecipeName} onChange={e => setNewRecipeName(e.target.value)} placeholder="e.g. Thai Peanut Noodles" autoFocus onKeyDown={e => e.key === "Enter" && createRecipe()} />
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <Button onClick={() => setRecipeModal(false)}>Cancel</Button>
+            <Button variant="accent" disabled={!newRecipeName.trim()} onClick={createRecipe}>Create</Button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
