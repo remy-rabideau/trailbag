@@ -17,6 +17,11 @@
   RewriteRule ^about\.html$ /about [R=301,L]
   RewriteRule ^about/?$ about.html [L]
 
+  # The same for trailbag.camp/starter-ingredients.
+  RewriteCond %{THE_REQUEST} \s/+starter-ingredients\.html[\s?]
+  RewriteRule ^starter-ingredients\.html$ /starter-ingredients [R=301,L]
+  RewriteRule ^starter-ingredients/?$ starter-ingredients.html [L]
+
   # App pages that people may type or bookmark on the main domain.
   RewriteRule ^((?:recipes|ingredients|rankings)(?:/.*)?)$ https://app.trailbag.camp/$1 [R=301,L]
 </IfModule>

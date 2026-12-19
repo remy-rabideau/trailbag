@@ -30,8 +30,11 @@ The folder mirrors the live site, **trailbag.camp**:
 ```
 index.html        home page                    trailbag.camp
 about.html        about + how to use it        trailbag.camp/about
-site.css          styles for those two pages
-.htaccess         /about URL, redirects, blocks database files
+starter-ingredients.html                 trailbag.camp/starter-ingredients
+                  download page for the file below
+trailbag-starter-ingredients.json        ingredients to import into the app
+site.css          styles for the three pages above
+.htaccess         /about and /starter-ingredients URLs, redirects, blocks database files
 app/              the app itself               app.trailbag.camp
   index.html      the whole app (React via CDN, no build step)
   api.php         accounts + saving (PHP + SQLite)
@@ -49,7 +52,7 @@ When TrailBag is hosted on a server with PHP, people can create an account with 
 
 ### Deploying (DirectAdmin / shared hosting such as WebHostingPad)
 
-1. Upload the root files (`index.html`, `about.html`, `site.css`, `.htaccess`) to `domains/trailbag.camp/public_html/`.
+1. Upload the root files (`index.html`, `about.html`, `starter-ingredients.html`, `trailbag-starter-ingredients.json`, `site.css`, `.htaccess`) to `domains/trailbag.camp/public_html/`.
 2. Create the subdomain **app.trailbag.camp**; its folder is `public_html/app/`. Upload everything in `app/` there, including `app/data/.htaccess`.
 3. The SQLite database (`app/data/trailbag.sqlite`) is created on the first request. Requirements: PHP 7.4+ with the `pdo_sqlite` extension (on by default on most hosts; see **PHP Version Selector → Extensions**).
 
